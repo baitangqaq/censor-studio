@@ -169,9 +169,22 @@ def _format_output_filename(template: str, orig_path: Path, counter: int, ext: s
     return f"{out}.{ext}"
 
 
+# 仅跟踪会改变成品内容的设置。画笔、撤销预算和自动递增的文件名序号不影响已存标记。
+RENDER_KEYS = {
+    "format", "quality", "upscale_enabled", "upscale_model",
+    "text_font", "text_size", "text_color", "text_stroke", "text_align",
+    "wm_enabled", "wm_path", "wm_position", "wm_opacity", "wm_scale",
+}
+
+
+class StaleState(ValueError):
+    pass
+
+
 @dataclass
 class OutputSnapshot:
     epoch: int
+    render_version: int
     version: int
     source: Path
     work: np.ndarray
@@ -204,6 +217,7 @@ class StudioState:
         self.history = editor_history.History(self._tmp_dir)
         self.export_lock = threading.Lock()
         self.file_epoch = 0
+        self.render_version = 0
         self._image_versions: dict[int, int] = {}
         self._thumb_cache: OrderedDict[int, bytes] = OrderedDict()
         self._exported_indices: set[int] = set()
@@ -272,6 +286,7 @@ class StudioState:
                 self._fonts_loaded = True
                 if not self.default_font and result:
                     self.default_font = result[0]["path"]
+                    self.invalidate_render()
         except Exception:
             with self.lock:
                 self._fonts_loaded = True
@@ -339,9 +354,10 @@ class StudioState:
             return sorted(files, key=lambda f: f.stat().st_mtime)
         return sorted(files, key=_natural_key)
 
-    def reorder(self, new_order: list[int]) -> dict[str, Any]:
+    def reorder(self, new_order: list[int], epoch: int | None = None) -> dict[str, Any]:
         """按指定的旧索引排列无损重排图片顺序（保留所有打码、字框、撤销栈与导出标记）。"""
         with self.lock:
+            self._check_epoch(epoch)
             n = len(self.files)
             if len(new_order) != n or sorted(new_order) != list(range(n)):
                 raise ValueError("无效的图片排序序列")
@@ -362,8 +378,9 @@ class StudioState:
             summary["mapping"] = {str(k): v for k, v in mapping.items()}
             return summary
 
-    def resort(self, mode: str) -> dict[str, Any]:
+    def resort(self, mode: str, epoch: int | None = None) -> dict[str, Any]:
         with self.lock:
+            self._check_epoch(epoch)
             if not self.files:
                 self.config["sort_mode"] = mode
                 self.save_config()
@@ -374,7 +391,7 @@ class StudioState:
             new_order = [old_index_by_path[p] for p in new_paths]
             self.config["sort_mode"] = mode
             self.save_config()
-        return self.reorder(new_order)
+            return self.reorder(new_order, epoch)
 
     def get_summary(self) -> dict[str, Any]:
         with self.lock:
@@ -392,6 +409,7 @@ class StudioState:
                 })
             return {
                 "epoch": self.file_epoch,
+                "render_version": self.render_version,
                 "folder": self.folder,
                 "count": len(self.files),
                 "images": img_list,
@@ -469,7 +487,7 @@ class StudioState:
 
     def _check_epoch(self, epoch: int | None) -> None:
         if epoch is not None and self.file_epoch != epoch:
-            raise ValueError("图包或顺序已改变，请刷新页面后重试")
+            raise StaleState("图包或顺序已改变，请刷新页面后重试")
 
     def edit(self, idx: int, operation, epoch: int | None = None) -> dict[str, Any]:
         with self.lock:
@@ -504,6 +522,16 @@ class StudioState:
             self._exported_indices.discard(idx)
         self.text_boxes[idx] = boxes
 
+    def invalidate_render(self) -> None:
+        # 调用方在会话锁内修改样式并递增版本。即使参数改回原值，旧导出也不能覆盖新状态。
+        self.render_version += 1
+        self._exported_indices.clear()
+
+    def set_roles(self, roles: list[dict]) -> None:
+        if roles != self.roles:
+            self.invalidate_render()
+            self.roles = roles
+
     def get_watermark_rgba(self) -> np.ndarray | None:
         wm_path = str(self.config.get("wm_path", "") or "").strip()
         if not self.config.get("wm_enabled") or not wm_path or not Path(wm_path).exists():
@@ -520,7 +548,7 @@ class StudioState:
         models = upscaler_core.list_upscaler_models()
         if not models:
             return None
-        want = (model_name or self.config.get("upscale_model") or "").strip()
+        want = (model_name or "").strip()
         for m in models:
             if m["name"] == want or m["path"] == want:
                 return Path(m["path"])
@@ -530,7 +558,7 @@ class StudioState:
         with self.lock:
             self._check_epoch(epoch)
             return OutputSnapshot(
-                self.file_epoch, self._image_versions.get(idx, 0), self.files[idx],
+                self.file_epoch, self.render_version, self._image_versions.get(idx, 0), self.files[idx],
                 self.get_work(idx), copy.deepcopy(self.text_boxes.get(idx, [])),
                 copy.deepcopy(self.roles_map()), dict(self.config), self.default_font,
                 self.get_watermark_rgba(),
@@ -573,8 +601,11 @@ class StudioState:
         upscale: bool | None = None,
         upscale_model: str | None = None,
         epoch: int | None = None,
-    ) -> Path:
+        expected_render: int | None = None,
+    ) -> tuple[Path, bool, int]:
         snap = self.snapshot(idx, epoch)
+        if expected_render is not None and snap.render_version != expected_render:
+            raise StaleState("导出设置已更改，请重新批量导出")
         do_up = bool(snap.config.get("upscale_enabled", False)) if upscale is None else bool(upscale)
         composed = self.compose_for_output(snap, upscale=do_up, upscale_model=upscale_model)
         fmt = str(snap.config.get("format", "jpg")).lower()
@@ -585,11 +616,13 @@ class StudioState:
         target = core.unique_path(out_dir / fname)
         core.write_image(composed, target, quality=quality)
         with self.lock:
-            if (snap.epoch == self.file_epoch
-                    and snap.version == self._image_versions.get(idx, 0)
-                    and snap.boxes == self.text_boxes.get(idx, [])):
+            current = (snap.epoch == self.file_epoch
+                       and snap.render_version == self.render_version
+                       and snap.version == self._image_versions.get(idx, 0)
+                       and snap.boxes == self.text_boxes.get(idx, []))
+            if current:
                 self._exported_indices.add(idx)
-        return target
+            return target, current, self.render_version
 
     def create_task(self, title: str) -> str:
         tid = uuid.uuid4().hex[:12]
@@ -825,14 +858,17 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json(summary)
                 return
 
+            if path in ("/api/sort", "/api/reorder") and type(body.get("epoch")) is not int:
+                raise StaleState("缺少有效的图包版本，请刷新页面后重试")
+
             if path == "/api/sort":
                 mode = str(body.get("sort_mode", "name"))
-                self._send_json(STATE.resort(mode))
+                self._send_json(STATE.resort(mode, body["epoch"]))
                 return
 
             if path == "/api/reorder":
                 order = [int(x) for x in body.get("order", [])]
-                self._send_json(STATE.reorder(order))
+                self._send_json(STATE.reorder(order, body["epoch"]))
                 return
 
             if path == "/api/config":
@@ -840,15 +876,18 @@ class StudioHandler(BaseHTTPRequestHandler):
                     if "undo_budget_mb" in body:
                         body["undo_budget_mb"] = max(0, int(body["undo_budget_mb"]))
                         STATE.history.trim(body["undo_budget_mb"])
+                    if any(k in RENDER_KEYS and STATE.config[k] != v for k, v in body.items()):
+                        STATE.invalidate_render()
                     for k, v in body.items():
                         if k in DEFAULT_WEB_CONFIG:
                             STATE.config[k] = v
                     if "conf" in body:
                         STATE.engine.conf = float(body["conf"])
-                    if "text_font" in body and body["text_font"]:
-                        STATE.default_font = body["text_font"]
+                    if "text_font" in body:
+                        STATE.default_font = body["text_font"] or core.default_font_path()
                     STATE.save_config()
-                self._send_json({"ok": True, "config": STATE.config})
+                    response = {"ok": True, "config": dict(STATE.config), "render_version": STATE.render_version}
+                self._send_json(response)
                 return
 
             if path == "/api/roles":
@@ -856,15 +895,14 @@ class StudioHandler(BaseHTTPRequestHandler):
                 if not isinstance(new_roles, list):
                     raise ValueError("roles 必须是数组")
                 with STATE.lock:
-                    if STATE.roles != new_roles:
-                        STATE._exported_indices.clear()
-                    STATE.roles = new_roles
+                    STATE.set_roles(new_roles)
+                    version = STATE.render_version
                     # 同步更新审核台条目里的 role_name
                     rmap = {r["id"]: r["name"] for r in new_roles}
                     for it in STATE.script_items:
                         if it.get("role_id") in rmap:
                             it["role_name"] = rmap[it["role_id"]]
-                self._send_json({"ok": True, "roles": STATE.roles})
+                self._send_json({"ok": True, "roles": new_roles, "render_version": version})
                 return
 
             # -------------------- 打码相关 --------------------
@@ -1079,13 +1117,15 @@ class StudioHandler(BaseHTTPRequestHandler):
                     STATE.script_filename = filename
                     STATE.script_raw = raw_text
                     STATE.script_items = parsed_res["items"]
-                    STATE.roles = parsed_res["roles"]
+                    STATE.set_roles(parsed_res["roles"])
+                    version = STATE.render_version
                     STATE.script_offset = 0
                 self._send_json({
                     "ok": True,
                     "filename": filename,
                     "shots_count": parsed_res["shots_count"],
-                    "roles": STATE.roles,
+                    "render_version": version,
+                    "roles": parsed_res["roles"],
                     "items": STATE.script_items,
                     "offset": STATE.script_offset,
                 })
@@ -1254,11 +1294,13 @@ class StudioHandler(BaseHTTPRequestHandler):
                 out_dir.mkdir(parents=True, exist_ok=True)
                 with STATE.export_lock:
                     counter = int(STATE.config.get("name_counter", 1))
-                    saved_path = STATE.export_one(idx, out_dir, counter, epoch=body.get("epoch"))
+                    saved_path, exported, version = STATE.export_one(
+                        idx, out_dir, counter, epoch=body.get("epoch"))
                     with STATE.lock:
                         STATE.config["name_counter"] = counter + 1
                         STATE.save_config()
-                self._send_json({"ok": True, "saved_path": str(saved_path), "next_counter": counter + 1})
+                self._send_json({"ok": True, "saved_path": str(saved_path), "next_counter": counter + 1,
+                                 "exported": exported, "render_version": version})
                 return
 
             if path == "/api/export/batch":
@@ -1268,8 +1310,6 @@ class StudioHandler(BaseHTTPRequestHandler):
                 req_indices = body.get("indices")
                 only_modified = bool(body.get("only_modified", False))
                 auto_renumber = bool(body.get("auto_renumber", STATE.config.get("auto_renumber", True)))
-                do_upscale = bool(body.get("upscale_enabled", STATE.config.get("upscale_enabled", False)))
-                up_model = str(body.get("upscale_model") or STATE.config.get("upscale_model") or "").strip() or None
                 out_dir = Path(out_dir_str)
                 out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1277,6 +1317,10 @@ class StudioHandler(BaseHTTPRequestHandler):
                     if not STATE.files:
                         raise ValueError("当前没有加载图片")
                     epoch = body.get("epoch", STATE.file_epoch)
+                    STATE._check_epoch(epoch)
+                    render_version = STATE.render_version
+                    do_upscale = bool(body.get("upscale_enabled", STATE.config.get("upscale_enabled", False)))
+                    up_model = str(body.get("upscale_model") or STATE.config.get("upscale_model") or "").strip() or None
                     filenames = [f.name for f in STATE.files]
                     n_files = len(filenames)
                     if isinstance(req_indices, list):
@@ -1327,6 +1371,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                                 upscale=do_upscale,
                                 upscale_model=up_model,
                                 epoch=epoch,
+                                expected_render=render_version,
                             )
                             cur_counter += 1
                         with STATE.lock:
@@ -1371,6 +1416,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
 
             self.send_error(404)
+        except StaleState as exc:
+            self._send_json({"error": str(exc)}, status=409)
         except Exception as exc:
             self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=500)
 

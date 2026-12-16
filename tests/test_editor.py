@@ -90,7 +90,7 @@ class EditorTests(unittest.TestCase):
     def test_no_hot_path_png_or_reorder_write(self):
         with patch.object(cv2, "imencode", wraps=cv2.imencode) as encode:
             self.brush()
-            self.post("reorder", order=[1, 0])
+            self.post("reorder", order=[1, 0], epoch=self.state.file_epoch)
             self.assertFalse(encode.called)
         self.assertTrue(self.post("censor/undo", idx=1)["ok"])
         np.testing.assert_array_equal(self.state.get_orig(1), self.state.get_work(1))
@@ -149,6 +149,83 @@ class EditorTests(unittest.TestCase):
             self.post("censor/brush", idx=0, points=[[44, 30]], epoch=epoch)
         self.assertFalse(s.history.stacks)
 
+    def test_order_requests_check_epoch_before_any_change(self):
+        s = self.state
+        self.brush()
+        s.set_boxes(0, [{"text": "A"}])
+        old = s.file_epoch
+        res = self.post("reorder", order=[1, 0], epoch=old)
+        for route, args in [("reorder", {"order": [1, 0]}), ("sort", {"sort_mode": "mtime_desc"})]:
+            for invalid in ({}, {"epoch": old}):
+                with self.assertRaises(requests.HTTPError) as failure:
+                    self.post(route, **args, **invalid)
+                self.assertEqual(failure.exception.response.status_code, 409)
+        self.assertEqual(s.file_epoch, res["epoch"])
+        self.assertEqual(s.config["sort_mode"], "name")
+        self.assertEqual([f.name for f in s.files], ["B.png", "A.png"])
+        self.assertEqual(s.text_boxes[1][0]["text"], "A")
+        self.assertEqual(len(s.history.stacks[1]), 1)
+        self.post("sort", sort_mode="name", epoch=res["epoch"])
+        self.assertEqual(s.text_boxes[0][0]["text"], "A")
+        self.assertTrue(s.undo_censor(0)["ok"])
+
+    def test_concurrent_sort_and_reorder_only_one_wins(self):
+        epoch = self.state.file_epoch
+        gate = threading.Barrier(2)
+
+        def attempt(route, **args):
+            gate.wait(timeout=5)
+            try:
+                self.post(route, epoch=epoch, **args)
+                return 200
+            except requests.HTTPError as exc:
+                return exc.response.status_code
+
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(attempt, "sort", sort_mode="name")
+            second = pool.submit(attempt, "reorder", order=[1, 0])
+            self.assertEqual(sorted([first.result(), second.result()]), [200, 409])
+        self.assertEqual(self.state.file_epoch, epoch + 1)
+
+    def test_render_changes_during_encode_do_not_restore_saved_flag(self):
+        s = self.state
+        original_write = web.core.write_image
+        roles = [dict(r, color="#124578") for r in s.roles]
+        for route, args in [("roles", {"roles": roles}), ("config", {"wm_opacity": 37}),
+                            ("config", {"quality": 90})]:
+            self.assertTrue(self.post("export/single", idx=0)["exported"])
+            started, resume = threading.Event(), threading.Event()
+
+            def slow_write(*a, **kw):
+                started.set()
+                self.assertTrue(resume.wait(5))
+                original_write(*a, **kw)
+
+            with patch.object(web.core, "write_image", slow_write), ThreadPoolExecutor(1) as pool:
+                save = pool.submit(self.post, "export/single", idx=0)
+                try:
+                    self.assertTrue(started.wait(5))
+                    response = self.post(route, **args)
+                    self.assertNotIn(0, s._exported_indices)
+                finally:
+                    resume.set()
+                result = save.result()
+            self.assertTrue(Path(result["saved_path"]).exists())
+            self.assertFalse(result["exported"])
+            self.assertEqual(result["render_version"], response["render_version"])
+            self.assertFalse(s.get_summary()["images"][0]["exported"])
+
+    def test_unchanged_or_non_render_config_keeps_badge(self):
+        s = self.state
+        result = self.post("export/single", idx=0)
+        self.post("config", quality=s.config["quality"], undo_budget_mb=8,
+                  brush_radius=11, name_counter=45)
+        self.post("roles", roles=s.roles)
+        self.assertEqual(s.render_version, result["render_version"])
+        self.assertIn(0, s._exported_indices)
+        self.post("config", upscale_enabled=True)
+        self.assertNotIn(0, s._exported_indices)
+
     def test_export_uses_immutable_work_and_boxes(self):
         s = self.state
         self.brush()
@@ -177,7 +254,7 @@ class EditorTests(unittest.TestCase):
         self.brush()
         before = self.state.get_work(0).copy()
         self.post("boxes/0", boxes=[{"text": "A"}])
-        self.post("reorder", order=[1, 0])
+        self.post("reorder", order=[1, 0], epoch=self.state.file_epoch)
         self.post("project/save", path=path)
         self.state.open_folder(str(self.inputs))
         data = self.post("project/load", path=path)
