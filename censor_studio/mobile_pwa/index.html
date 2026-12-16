@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#111318" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="CensorStudio" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <title>Censor Studio 手机版</title>
+  <link rel="stylesheet" href="./mobile.css" />
+</head>
+<body>
+  <!-- 隐藏原生文件选择器 -->
+  <input type="file" id="filePickImages" accept="image/*" multiple class="hidden" />
+  <input type="file" id="filePickScript" accept=".md,.txt,.csv,.tsv,text/plain" class="hidden" />
+  <input type="file" id="filePickWm" accept="image/*" class="hidden" />
+
+  <div class="app-shell">
+    <!-- ==================== 顶部精简栏 ==================== -->
+    <header class="m-topbar">
+      <div class="m-top-left">
+        <button class="m-btn m-btn-primary" id="mBtnPickImages">📂 选图</button>
+        <button class="m-btn" id="mBtnPickScript">📄 文档</button>
+      </div>
+
+      <button class="m-pos-pill" id="mPosPill" title="点击打开图片缩略图快选">
+        <span id="mPosText">0 / 0</span> ▾
+      </button>
+
+      <div class="m-top-right">
+        <button class="m-btn" id="mBtnUndo" title="支持隔图撤销">↩️ 撤</button>
+        <button class="m-btn m-btn-accent" id="mBtnExport">💾 导出</button>
+      </div>
+    </header>
+
+    <!-- ==================== 中央全屏手势画布 ==================== -->
+    <main class="m-stage" id="mStage">
+      <canvas id="mCanvas"></canvas>
+
+      <!-- 右上角轻量悬浮辅助按钮 -->
+      <div class="m-float-tr" id="mFloatTr">
+        <button class="m-icon-pill" id="mBtnFit" title="适应屏幕">⛶</button>
+        <button class="m-icon-pill" id="mBtnHideText" title="隐藏/显示文字">👁️</button>
+        <button class="m-icon-pill" id="mBtnResetImg" title="重置本图打码">🔄</button>
+      </div>
+
+      <!-- 选中字框时的顶部快捷操作浮条 -->
+      <div class="m-box-bar hidden" id="mBoxBar">
+        <button class="m-pill-btn" id="mBoxEdit">✏️ 改字</button>
+        <select id="mBoxRoleSel" class="m-pill-sel"></select>
+        <button class="m-pill-btn" id="mBoxSizeDown">A-</button>
+        <button class="m-pill-btn" id="mBoxSizeUp">A+</button>
+        <button class="m-pill-btn" id="mBoxRelayout">✨重排</button>
+        <button class="m-pill-btn danger" id="mBoxDel">🗑️</button>
+      </div>
+
+      <!-- 笔刷快捷悬浮调参条（在涂抹/橡皮模式下可折叠展开） -->
+      <div class="m-brush-bar hidden" id="mBrushBar">
+        <div class="m-effect-pills" id="mEffectPills">
+          <button class="m-chip active" data-eff="mosaic">马赛克</button>
+          <button class="m-chip" data-eff="blur">模糊</button>
+          <button class="m-chip" data-eff="solid">纯色</button>
+          <button class="m-chip" data-eff="bar">黑条</button>
+        </div>
+        <div class="m-slider-inline">
+          <span>笔刷 <b id="mBrushVal">34</b></span>
+          <input type="range" id="mBrushSlider" min="8" max="150" value="34" />
+          <span>强度 <b id="mStrengthVal">5</b></span>
+          <input type="range" id="mStrengthSlider" min="1" max="10" value="5" style="max-width:76px;" />
+        </div>
+      </div>
+
+      <!-- 左右拇指翻页按钮 -->
+      <button class="m-nav-fab left hidden" id="mBtnPrev">◀</button>
+      <button class="m-nav-fab right hidden" id="mBtnNext">▶</button>
+
+      <!-- 空状态欢迎屏 -->
+      <div class="m-empty" id="mEmpty">
+        <div class="m-empty-box">
+          <div class="m-logo-circle">CS</div>
+          <h2>Censor Studio 手机版</h2>
+          <p>纯手机离线全屏 PWA · 双指捏合缩放<br/>单指丝滑涂抹打码 · 台词池逐张嵌字 · 隔图撤销</p>
+          <div class="m-empty-actions">
+            <button class="m-btn m-btn-primary m-btn-lg" id="mEmptyPickImg">📂 从相册选择图包（可多选）</button>
+            <button class="m-btn m-btn-lg" id="mEmptyPickDoc">📄 导入分镜文档 / 粘贴文本</button>
+          </div>
+          <div class="m-install-tip" id="mInstallTip">
+            💡 点浏览器菜单 <b>「添加到主屏幕」</b> 即可像原生 App 一样全屏运行
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- ==================== 悬浮「下一条待嵌提词条」 ==================== -->
+    <div class="m-ticker hidden" id="mTicker">
+      <div class="m-ticker-left" id="mTickerOpenPool">
+        <div class="m-ticker-meta">
+          <span class="m-dot" id="mTickerDot"></span>
+          <span id="mTickerRole">角色</span>
+          <span class="m-ticker-shot" id="mTickerShot">#001</span>
+          <span class="m-ticker-prog" id="mTickerProg">0/0</span>
+        </div>
+        <div class="m-ticker-text" id="mTickerText">下一条待嵌台词内容预览...</div>
+      </div>
+      <div class="m-ticker-btns">
+        <button class="m-btn m-btn-primary" id="mTickerPlaceOne">⚡ 嵌本图</button>
+        <button class="m-btn m-btn-accent" id="mTickerPlaceShot">📦 整镜</button>
+      </div>
+    </div>
+
+    <!-- ==================== 底部 5 大触控工具栏 ==================== -->
+    <nav class="m-bottom-nav">
+      <button class="m-nav-item active" data-tool="brush" id="mNavBrush">
+        <span class="m-nav-ico">🖌️</span>
+        <span class="m-nav-lbl">涂抹</span>
+      </button>
+      <button class="m-nav-item" data-tool="eraser" id="mNavEraser">
+        <span class="m-nav-ico">🧽</span>
+        <span class="m-nav-lbl">橡皮</span>
+      </button>
+      <button class="m-nav-item" data-tool="select" id="mNavSelect">
+        <span class="m-nav-ico">👆</span>
+        <span class="m-nav-lbl">调字</span>
+      </button>
+      <button class="m-nav-item" id="mNavPool">
+        <span class="m-nav-ico">📋</span>
+        <span class="m-nav-lbl">台词池</span>
+        <span class="m-badge hidden" id="mPoolBadge">0</span>
+      </button>
+      <button class="m-nav-item" id="mNavSettings">
+        <span class="m-nav-ico">🎨</span>
+        <span class="m-nav-lbl">角色/设置</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- ==================== 抽屉 1：台词池 & 审稿台 ==================== -->
+  <div class="m-sheet-mask hidden" id="sheetPool">
+    <div class="m-sheet m-sheet-tall">
+      <div class="m-sheet-head">
+        <div class="m-seg">
+          <button class="m-seg-btn active" data-sub="pool" id="subBtnPool">📋 逐张嵌字池</button>
+          <button class="m-seg-btn" data-sub="review" id="subBtnReview">📝 审稿 &amp; AI润色</button>
+        </div>
+        <button class="m-close-btn" data-close="sheetPool">✕</button>
+      </div>
+
+      <!-- 子页 1：逐张嵌字台词池 -->
+      <div class="m-sheet-body" id="subPoolBody">
+        <div class="m-row-bar">
+          <input type="text" id="mPoolSearch" placeholder="搜镜号 / 台词 / 角色..." style="flex:1;" />
+          <label class="m-chk"><input type="checkbox" id="mPoolOnlyUnplaced" checked /> 仅未嵌</label>
+          <button class="m-btn m-btn-sm" id="mPoolAddManual">+加字</button>
+        </div>
+        <div class="m-pool-scroll" id="mPoolList"></div>
+      </div>
+
+      <!-- 子页 2：审稿与 DeepSeek 润色 -->
+      <div class="m-sheet-body hidden" id="subReviewBody">
+        <div class="m-review-tools">
+          <button class="m-btn m-btn-primary m-btn-sm" id="mRevPickFile">📄 导入文档</button>
+          <button class="m-btn m-btn-sm" id="mRevPaste">📋 粘贴文本</button>
+          <select id="mPolishStrength" class="m-sel-sm">
+            <option value="light">轻度润色</option>
+            <option value="medium">适度润色</option>
+            <option value="none">仅核对角色</option>
+          </select>
+          <button class="m-btn m-btn-ai m-btn-sm" id="mBtnRunAI">🤖 DeepSeek润色</button>
+        </div>
+        <div class="m-review-subtools">
+          <span class="m-muted" id="mRevStats">共 0 条</span>
+          <div style="display:flex;gap:5px;">
+            <button class="m-btn m-btn-xs" id="mRevCheckDlg">全选对话</button>
+            <button class="m-btn m-btn-xs" id="mRevToggleNar">切换背景时间</button>
+            <button class="m-btn m-btn-xs" id="mRevAllPolished">全用润色</button>
+            <button class="m-btn m-btn-xs" id="mRevAllRaw">全回原文</button>
+          </div>
+        </div>
+        <div class="m-pool-scroll" id="mReviewList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 抽屉 2：角色配色 & API & 水印设置 ==================== -->
+  <div class="m-sheet-mask hidden" id="sheetSettings">
+    <div class="m-sheet m-sheet-tall">
+      <div class="m-sheet-head">
+        <h3>🎨 角色配色 &amp; 全局设置</h3>
+        <button class="m-close-btn" data-close="sheetSettings">✕</button>
+      </div>
+      <div class="m-sheet-body m-scroll-pad">
+        <div class="m-card">
+          <div class="m-card-head">
+            <span>角色文字样式（心理独白同色 · 改色全套联动）</span>
+            <button class="m-btn m-btn-xs" id="mBtnAddRole">+ 角色</button>
+          </div>
+          <div id="mRolesList" class="m-roles-stack"></div>
+        </div>
+
+        <div class="m-card">
+          <div class="m-card-head"><span>🤖 DeepSeek / OpenAI 兼容 API（仅用于润色）</span></div>
+          <div class="m-field">
+            <label>Base URL</label>
+            <input type="text" id="mApiBase" placeholder="https://api.deepseek.com/v1" />
+          </div>
+          <div class="m-field">
+            <label>API Key</label>
+            <input type="password" id="mApiKey" placeholder="sk-..." />
+          </div>
+          <div class="m-field">
+            <label>模型名 (Model)</label>
+            <input type="text" id="mApiModel" placeholder="deepseek-chat" />
+          </div>
+          <button class="m-btn m-btn-primary" id="mBtnSaveApi">保存 API 设置</button>
+        </div>
+
+        <div class="m-card">
+          <div class="m-card-head"><span>💧 自定义水印（导出时叠加）</span></div>
+          <label class="m-chk"><input type="checkbox" id="mWmEnabled" /> 开启水印</label>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button class="m-btn m-btn-sm" id="mBtnPickWm">选择透明 PNG 水印</button>
+            <span class="m-muted" id="mWmName">未选择</span>
+          </div>
+          <div class="m-field">
+            <label>位置</label>
+            <select id="mWmPos">
+              <option value="bottom-right">右下</option>
+              <option value="bottom-left">左下</option>
+              <option value="top-right">右上</option>
+              <option value="top-left">左上</option>
+              <option value="center">居中</option>
+            </select>
+          </div>
+          <div class="m-slider-inline">
+            <span>透明度 <b id="mWmOpVal">60</b>%</span>
+            <input type="range" id="mWmOp" min="10" max="100" value="60" />
+          </div>
+          <div class="m-slider-inline">
+            <span>大小 <b id="mWmScVal">15</b>%</span>
+            <input type="range" id="mWmSc" min="5" max="45" value="15" />
+          </div>
+        </div>
+
+        <div class="m-card">
+          <div class="m-card-head"><span>📲 安装为全屏手机 App</span></div>
+          <p class="m-muted" style="margin:0;line-height:1.6;">
+            • <b>iPhone (Safari)</b>：点底部「分享 ⬆」→「添加到主屏幕」<br/>
+            • <b>Android (Chrome/Edge)</b>：点右上角菜单「⋮」→「安装应用 / 添加到主屏幕」
+          </p>
+          <button class="m-btn m-btn-accent hidden" id="mBtnInstallPwa">📲 一键安装到手机桌面</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 抽屉 3：缩略图快选 & 调序 & 导出勾选 ==================== -->
+  <div class="m-sheet-mask hidden" id="sheetThumbs">
+    <div class="m-sheet m-sheet-tall">
+      <div class="m-sheet-head">
+        <h3>🖼️ 图包排序与勾选 (<span id="mThumbTotal">0</span> 张)</h3>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="m-btn m-btn-sm m-btn-primary" id="mThumbAddMore">+ 追加</button>
+          <button class="m-close-btn" data-close="sheetThumbs">✕</button>
+        </div>
+      </div>
+      <div class="m-row-bar" style="justify-content:space-between;">
+        <label class="m-chk">
+          <input type="checkbox" id="mThumbSelectAll" checked />
+          <span id="mThumbSelStat">导出已选 0/0</span>
+        </label>
+        <div style="display:flex;gap:6px;">
+          <button class="m-btn m-btn-xs" id="mThumbSelMod">仅已编</button>
+          <button class="m-btn m-btn-xs" id="mThumbSelInv">反选</button>
+        </div>
+      </div>
+      <div class="m-sheet-body">
+        <div class="m-thumb-grid" id="mThumbGrid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 抽屉 4：导出面板 ==================== -->
+  <div class="m-sheet-mask hidden" id="sheetExport">
+    <div class="m-sheet">
+      <div class="m-sheet-head">
+        <h3>💾 导出成图</h3>
+        <button class="m-close-btn" data-close="sheetExport">✕</button>
+      </div>
+      <div class="m-sheet-body m-scroll-pad">
+        <div class="m-field">
+          <label>导出格式</label>
+          <select id="mExpFormat">
+            <option value="image/jpeg">JPG（推荐，体积小）</option>
+            <option value="image/png">PNG（无损）</option>
+          </select>
+        </div>
+        <div class="m-slider-inline">
+          <span>JPG 质量 <b id="mExpQualVal">94</b>%</span>
+          <input type="range" id="mExpQual" min="65" max="100" value="94" />
+        </div>
+        <button class="m-btn m-btn-primary m-btn-lg" id="mBtnExpSingle">📥 保存当前张（支持直接存相册/分享）</button>
+        <div class="m-muted" style="line-height:1.5;">
+          💡 批量打包将按你在图包网格里排好的剧情顺序，自动从 <b>001</b> 开始连续重命名导出已勾选的图片（默认已全选，可点顶部进度条调整顺序或勾选）。
+        </div>
+        <button class="m-btn m-btn-accent m-btn-lg" id="mBtnExpZip">📦 打包导出已选 0 张（001~N 重命名）</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 轻量弹窗：改字 / 粘贴文档 / 进度 ==================== -->
+  <div class="m-modal-mask hidden" id="mModalText">
+    <div class="m-modal">
+      <div class="m-modal-head">
+        <h4 id="mModalTextTitle">编辑文字</h4>
+        <button class="m-close-btn" data-close="mModalText">✕</button>
+      </div>
+      <textarea id="mModalTextarea" rows="5" placeholder="输入内容..."></textarea>
+      <div class="m-modal-foot">
+        <button class="m-btn" data-close="mModalText">取消</button>
+        <button class="m-btn m-btn-primary" id="mModalTextOk">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="m-modal-mask hidden" id="mModalProg">
+    <div class="m-modal">
+      <h4 id="mProgTitle" style="margin:0 0 10px;">处理中...</h4>
+      <div class="m-prog-track"><div class="m-prog-bar" id="mProgBar"></div></div>
+      <div class="m-muted" id="mProgMsg" style="text-align:center;margin-top:8px;">请稍候...</div>
+    </div>
+  </div>
+
+  <div class="m-toast-wrap" id="mToastWrap"></div>
+
+  <script src="./engine.js"></script>
+  <script src="./mobile.js"></script>
+</body>
+</html>

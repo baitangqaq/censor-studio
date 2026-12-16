@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Censor Studio Web 工作台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- 顶部主导航栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span class="brand-title">Censor Studio</span>
+      <span class="brand-badge">Web 工作台</span>
+    </div>
+
+    <div class="top-actions">
+      <button class="btn btn-primary" id="btnOpenFolder" title="打开图片文件夹">📂 打开图包</button>
+      <button class="btn" id="btnImportScriptTop" title="导入配套分镜或台词文档">📄 导入文档</button>
+      <div class="divider-v"></div>
+      <div class="view-switcher">
+        <button class="switch-btn active" data-view="canvas" id="tabViewCanvas">🎨 画布验收 &amp; 涂抹打码</button>
+        <button class="switch-btn" data-view="script" id="tabViewScript">
+          📝 批量嵌字审核台 <span class="pill-count" id="scriptCountBadge">0</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="top-right">
+      <button class="btn btn-ghost" id="btnLoadProject" title="加载 .cstudio.json 工程">📂 读工程</button>
+      <button class="btn btn-ghost" id="btnSaveProject" title="保存当前进度为工程文件">💾 存工程</button>
+      <button class="btn btn-ghost" id="btnApiSettings" title="配置 DeepSeek / OpenAI 兼容文本 API">⚙️ API设置</button>
+      <button class="btn btn-accent" id="btnBatchExportTop" title="批量导出整套成图">🚀 批量导出</button>
+    </div>
+  </header>
+
+  <!-- ==================== 视图 1：画布验收 & 涂抹打码 ==================== -->
+  <main class="workspace" id="viewCanvas">
+    <!-- 左栏：图片缩略图列表 -->
+    <aside class="sidebar-left">
+      <div class="panel-head">
+        <span class="panel-title">图片列表 <small id="imgCountLabel">(0)</small></span>
+        <select id="sortSelect" class="select-sm">
+          <option value="name">文件名排序</option>
+          <option value="mtime_desc">修改时间 新→旧</option>
+          <option value="mtime_asc">修改时间 旧→新</option>
+        </select>
+      </div>
+      <div class="folder-bar" id="folderPathBar" title="当前文件夹">未打开图包文件夹</div>
+      <div class="list-select-bar">
+        <label class="check-inline" title="全选 / 取消全选左侧要导出的图片">
+          <input type="checkbox" id="chkExportSelectAll" checked />
+          <span id="exportSelectedStat">已选 0/0</span>
+        </label>
+        <div class="inline-flex">
+          <button class="btn btn-xs" id="btnSelectModified" title="仅勾选已打码或已嵌字的图片">仅已编</button>
+          <button class="btn btn-xs" id="btnInvertSelect" title="反选">反选</button>
+        </div>
+      </div>
+      <div class="list-reorder-hint">↕ 拖动卡片或点 ↑↓ 自由调整剧情顺序</div>
+      <div class="image-list" id="imageList">
+        <div class="empty-hint">点击左上角「📂 打开图包」<br/>选择图片文件夹开始</div>
+      </div>
+    </aside>
+
+    <!-- 中栏：工具栏 + HTML5 交互画布 -->
+    <section class="canvas-stage">
+      <div class="canvas-toolbar">
+        <div class="tool-group" id="toolGroup">
+          <button class="tool-btn active" data-tool="brush" title="涂抹式画笔打码 (快捷键 B)">🖌️ 涂抹打码</button>
+          <button class="tool-btn" data-tool="eraser" title="橡皮擦局部还原原图 (快捷键 E)">🧽 橡皮擦</button>
+          <button class="tool-btn" data-tool="rect" title="矩形框选打码 (快捷键 M)">⬜ 框选打码</button>
+          <div class="divider-v"></div>
+          <button class="tool-btn" data-tool="select" title="点选/拖动/缩放/双击修改字框 (快捷键 V)">👆 选/调字框</button>
+          <button class="tool-btn" data-tool="newbox" title="在图上拖出新字框 (快捷键 T)">➕ 新建字框</button>
+        </div>
+
+        <div class="tool-group">
+          <button class="btn btn-sm" id="btnAutoCensor" title="YOLO 自动检测打码 (快捷键 A)">⚡ 自动打码</button>
+          <button class="btn btn-sm" id="btnAutoLayoutCur" title="用本地智能选位重新排布本图字框">✨ 重排本图</button>
+          <button class="btn btn-sm" id="btnToggleText" title="临时隐藏/显示文字层，方便观察底图 (快捷键 H)">👁️ 藏字</button>
+          <button class="btn btn-sm" id="btnRealPreview" title="切换后端真实渲染预览（含 Apple Emoji 与水印）">🖼️ 真实预览</button>
+          <button class="btn btn-sm" id="btnUndo" title="撤销上一步 (Ctrl+Z)">↩️ 撤销</button>
+          <button class="btn btn-sm btn-danger-ghost" id="btnResetCensor" title="重置当前图打码回原图 (快捷键 R)">🔄 重置</button>
+        </div>
+
+        <div class="tool-group nav-zoom-group">
+          <button class="btn btn-sm" id="btnPrevImg" title="上一张 (←)">◀</button>
+          <span class="pos-label" id="posLabel">0 / 0</span>
+          <button class="btn btn-sm" id="btnNextImg" title="下一张 (→)">▶</button>
+          <div class="divider-v"></div>
+          <button class="btn btn-sm" id="btnZoomOut" title="缩小">－</button>
+          <span class="zoom-label" id="zoomLabel">100%</span>
+          <button class="btn btn-sm" id="btnZoomIn" title="放大">＋</button>
+          <button class="btn btn-sm" id="btnZoomFit" title="适应画布 (快捷键 0)">适应</button>
+        </div>
+      </div>
+
+      <div class="canvas-viewport" id="canvasViewport">
+        <canvas id="mainCanvas"></canvas>
+        <!-- 自定义画笔圆形实时光标 -->
+        <div class="brush-cursor" id="brushCursor"></div>
+        <!-- 真实渲染预览遮罩提示 -->
+        <div class="preview-banner hidden" id="realPreviewBanner">
+          <span>🖼️ 当前为后端高清真机合成预览（含离线 Apple Emoji / 系统字体 / 水印）</span>
+          <button class="btn btn-sm btn-primary" id="btnExitRealPreview">退出预览继续编辑</button>
+        </div>
+        <!-- 空状态引导 -->
+        <div class="stage-empty" id="stageEmpty">
+          <div class="stage-empty-card">
+            <h2>欢迎使用 Censor Studio Web</h2>
+            <p>支持「先批量嵌字 → 逐图验收微调 → 画笔涂抹打码」，也支持直接打开图包纯打码。</p>
+            <div class="stage-empty-btns">
+              <button class="btn btn-primary btn-lg" id="btnEmptyOpenFolder">📂 打开图片文件夹</button>
+              <button class="btn btn-lg" id="btnEmptyImportScript">📄 导入配套分镜文档</button>
+            </div>
+            <div class="shortcut-tips">
+              <span><b>B</b> 涂抹画笔</span>
+              <span><b>E</b> 橡皮擦</span>
+              <span><b>V</b> 调字框</span>
+              <span><b>[ / ]</b> 调笔刷大小</span>
+              <span><b>滚轮</b> 缩放</span>
+              <span><b>空格+拖</b> 平移</span>
+              <span><b>← / →</b> 翻页</span>
+              <span><b>Ctrl+S</b> 保存</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="statusbar">
+        <span id="statusText">就绪。打开图包或导入文档开始工作。</span>
+        <span class="status-right" id="statusMeta"></span>
+      </div>
+    </section>
+
+    <!-- 右栏：属性与操作面板 -->
+    <aside class="sidebar-right">
+      <div class="right-tabs">
+        <button class="rtab" data-rtab="pool" id="rtabBtnPool">📋 台词池</button>
+        <button class="rtab active" data-rtab="censor">🖌️ 打码</button>
+        <button class="rtab" data-rtab="text">💬 角色/框</button>
+        <button class="rtab" data-rtab="export">💾 导出</button>
+      </div>
+
+      <!-- Tab 0: 待嵌台词池（审核完逐张自由挑选嵌字） -->
+      <div class="rtab-body" id="rtabPool">
+        <div class="card pool-head-card">
+          <div class="card-title-row">
+            <span class="card-title">待嵌台词队列</span>
+            <span class="pool-progress-text" id="poolProgressText">已嵌 0 / 0</span>
+          </div>
+          <div class="progress-track" style="height:6px;">
+            <div class="progress-bar" id="poolProgressBar" style="width:0%"></div>
+          </div>
+          <div class="pool-quick-actions">
+            <button class="btn btn-primary btn-sm" id="btnPlaceNextItem" title="将下一条未嵌台词智能选位嵌到当前图 (快捷键 Q)">⚡ 嵌下一条 (Q)</button>
+            <button class="btn btn-accent btn-sm" id="btnPlaceNextShot" title="将下一镜号未嵌的整组台词一次性嵌到当前图 (快捷键 W)">📦 嵌下一镜 (W)</button>
+          </div>
+          <div class="pool-filter-row">
+            <input type="text" id="poolSearchInput" placeholder="搜镜号 / 台词 / 角色..." style="flex:1;min-width:0;padding:4px 7px;font-size:12px;" />
+            <label class="check-inline" style="flex-shrink:0;">
+              <input type="checkbox" id="poolOnlyUnplaced" checked />
+              <span>仅未嵌</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="pool-list" id="poolList">
+          <div class="muted-center" style="margin-top:26px;">
+            还没有导入待嵌台词。<br/>
+            请先点顶部「📄 导入文档」并在审核台勾选确认，<br/>
+            即可在此边翻图边挑着逐张嵌字！
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 1: 打码面板 -->
+      <div class="rtab-body active" id="rtabCensor">
+        <div class="card">
+          <div class="card-title">打码效果</div>
+          <div class="effect-grid" id="effectGrid">
+            <button class="chip active" data-effect="mosaic">马赛克</button>
+            <button class="chip" data-effect="blur">高斯模糊</button>
+            <button class="chip" data-effect="solid">纯色遮盖</button>
+            <button class="chip" data-effect="bar">日式黑条</button>
+            <button class="chip" data-effect="heart">爱心贴图</button>
+          </div>
+          <div class="form-row hidden" id="solidColorRow">
+            <label>纯色颜色</label>
+            <input type="color" id="solidColorInput" value="#000000" />
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">画笔与涂抹参数 <small class="muted">([ / ] 调粗细)</small></div>
+          <div class="slider-row">
+            <label>画笔半径 <b id="brushRadiusVal">32</b> px</label>
+            <input type="range" id="brushRadiusSlider" min="6" max="180" value="32" />
+          </div>
+          <div class="slider-row">
+            <label>边缘羽化 <b id="brushFeatherVal">4</b> px</label>
+            <input type="range" id="brushFeatherSlider" min="0" max="24" value="4" />
+          </div>
+          <div class="slider-row">
+            <label>打码强度 <b id="strengthVal">5</b></label>
+            <input type="range" id="strengthSlider" min="1" max="10" value="5" />
+          </div>
+          <div class="hint-box">
+            💡 提示：涂抹打码仅作用在底图上，<b>不会糊掉已经嵌好的文字</b>；涂超了按 <b>E</b> 切橡皮擦即可局部擦回原图。
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">YOLO 自动检测辅助</div>
+          <div class="slider-row">
+            <label>检测置信度 <b id="confVal">0.55</b></label>
+            <input type="range" id="confSlider" min="0.15" max="0.90" step="0.05" value="0.55" />
+          </div>
+          <div class="class-checks" id="yoloClassesBox"></div>
+          <button class="btn btn-primary btn-block" id="btnAutoCensorPanel">⚡ 对当前图执行自动打码 (A)</button>
+        </div>
+      </div>
+
+      <!-- Tab 2: 嵌字 & 角色样式面板 -->
+      <div class="rtab-body" id="rtabText">
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title">角色样式与配色（改色全套联动）</span>
+            <button class="btn btn-xs" id="btnAddRole">+ 角色</button>
+          </div>
+          <div class="roles-list" id="rolesPanelList"></div>
+        </div>
+
+        <div class="card" id="selectedBoxCard">
+          <div class="card-title-row">
+            <span class="card-title">当前选中字框</span>
+            <button class="btn btn-xs btn-danger-ghost" id="btnDeleteSelectedBox">🗑️ 删除</button>
+          </div>
+          <div id="noBoxSelectedHint" class="muted-center">
+            在画布上点击任意字框进行微调，<br/>或点击上方角色的「+ 插入」快速添加字框
+          </div>
+          <div id="selectedBoxForm" class="hidden">
+            <div class="form-col">
+              <label>台词 / 文字内容（支持 Win+. 插入 Emoji）</label>
+              <textarea id="boxTextInput" rows="3" placeholder="输入台词内容..."></textarea>
+            </div>
+            <div class="form-row">
+              <label>所属角色</label>
+              <select id="boxRoleSelect" class="select-full"></select>
+            </div>
+            <div class="form-row">
+              <label>单独改字号</label>
+              <input type="number" id="boxSizeInput" min="10" max="200" step="2" placeholder="继承角色" />
+            </div>
+            <div class="form-row">
+              <label>对齐方式</label>
+              <select id="boxAlignSelect" class="select-full">
+                <option value="">继承角色</option>
+                <option value="left">左对齐</option>
+                <option value="center">居中</option>
+                <option value="right">右对齐</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>单独改颜色</label>
+              <div class="inline-flex">
+                <input type="color" id="boxColorOverride" value="#FF3B7F" />
+                <button class="btn btn-xs" id="btnClearBoxColorOverride" title="清除单独覆写，恢复跟随角色颜色">跟随角色</button>
+              </div>
+            </div>
+            <div class="form-row">
+              <label>背景底条</label>
+              <select id="boxBgSelect" class="select-full">
+                <option value="">继承角色</option>
+                <option value="true">开启半透明底条</option>
+                <option value="false">关闭底条</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title">本图字框列表 (<span id="curBoxesCount">0</span>)</span>
+            <button class="btn btn-xs btn-danger-ghost" id="btnClearCurBoxes">清空本图</button>
+          </div>
+          <div class="mini-box-list" id="curBoxesList"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3: 保存 / 水印 / 批量导出 -->
+      <div class="rtab-body" id="rtabExport">
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title">✨ 2× 高清放大（无 Prompt 二次元超分）</span>
+          </div>
+          <label class="check-inline" style="color:#c4b5fd;font-weight:600;">
+            <input type="checkbox" id="upscaleEnabledCheck" />
+            <span>导出时附带 2× 高清放大（先超分底图再高清嵌字）</span>
+          </label>
+          <div class="form-col">
+            <label>超分模型 <small class="muted">(支持往 models/upscalers 自由增删模型)</small></label>
+            <select id="upscaleModelSelect" class="select-full"></select>
+          </div>
+          <div class="form-row">
+            <span class="muted" id="upscaleDeviceText" style="font-size:11.5px;">检测设备中...</span>
+            <button class="btn btn-xs btn-ai" id="btnPreviewUpscale" title="在画布上实时预览当前图 2× 高清放大效果">🔍 预览放大效果</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">输出与命名</div>
+          <div class="form-col">
+            <label>输出文件夹</label>
+            <div class="input-with-btn">
+              <input type="text" id="outputDirInput" placeholder="请选择输出目录..." />
+              <button class="btn btn-sm" id="btnPickOutputDir">浏览</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <label>导出格式</label>
+            <select id="formatSelect" class="select-full">
+              <option value="jpg">JPG（体积小）</option>
+              <option value="png">PNG（无损）</option>
+            </select>
+          </div>
+          <div class="slider-row">
+            <label>JPG 质量 <b id="qualityVal">95</b></label>
+            <input type="range" id="qualitySlider" min="60" max="100" value="95" />
+          </div>
+          <div class="form-col">
+            <label class="check-inline" style="color:#93c5fd;font-weight:600;">
+              <input type="checkbox" id="autoRenumberCheck" checked />
+              <span>批量导出自动从 1 按当前顺序重命名</span>
+            </label>
+          </div>
+          <div class="form-col">
+            <label>文件名模板 <small class="muted">({num:3}=001, {name}=原名)</small></label>
+            <input type="text" id="nameTemplateInput" value="{num:3}" />
+          </div>
+          <div class="form-row">
+            <label>单张保存序号</label>
+            <input type="number" id="nameCounterInput" min="0" value="1" />
+          </div>
+          <div class="preview-name-box">批量预览：<code id="namePreviewText">001.jpg → 002.jpg …</code></div>
+
+          <div class="export-btns">
+            <button class="btn btn-primary btn-block" id="btnSaveSingle">💾 保存当前图 (Ctrl+S)</button>
+            <button class="btn btn-block" id="btnSaveAndNext">💾 保存并跳下一张 (Ctrl+Enter)</button>
+            <hr class="sep" />
+            <div class="muted" style="font-size:11.5px;line-height:1.45;">
+              💡 批量导出将严格按<b>左侧勾选列表的当前顺序</b>导出（默认已全选，可在左侧单独取消勾选）。
+            </div>
+            <button class="btn btn-accent btn-block" id="btnBatchExportPanel">🚀 批量导出已勾选 (0 张)</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">自定义水印</div>
+          <label class="check-inline">
+            <input type="checkbox" id="wmEnabledCheck" />
+            <span>导出时叠加水印</span>
+          </label>
+          <div class="form-col" style="margin-top:8px;">
+            <div class="input-with-btn">
+              <input type="text" id="wmPathInput" placeholder="选择透明 PNG 水印图..." />
+              <button class="btn btn-sm" id="btnPickWm">选择</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <label>水印位置</label>
+            <select id="wmPosSelect" class="select-full">
+              <option value="bottom-right">右下</option>
+              <option value="bottom-left">左下</option>
+              <option value="top-right">右上</option>
+              <option value="top-left">左上</option>
+              <option value="center">居中</option>
+            </select>
+          </div>
+          <div class="slider-row">
+            <label>不透明度 <b id="wmOpacityVal">60</b>%</label>
+            <input type="range" id="wmOpacitySlider" min="5" max="100" value="60" />
+          </div>
+          <div class="slider-row">
+            <label>大小占图宽 <b id="wmScaleVal">15</b>%</label>
+            <input type="range" id="wmScaleSlider" min="3" max="50" value="15" />
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- ==================== 视图 2：批量嵌字审核台（人工验收点 ①） ==================== -->
+  <main class="script-workspace hidden" id="viewScript">
+    <!-- 步骤条与操作顶栏 -->
+    <div class="script-topbar">
+      <div class="script-bar-left">
+        <button class="btn btn-primary" id="btnPickScriptFile">📄 导入文档 (.md / .txt)</button>
+        <button class="btn" id="btnPasteScript">📋 粘贴文本</button>
+        <span class="script-file-tag" id="scriptFileTag">尚未导入文档</span>
+      </div>
+
+      <div class="script-bar-mid">
+        <label class="inline-label">润色强度</label>
+        <select id="polishStrengthSelect" class="select-sm">
+          <option value="light">轻度活人感润色（推荐）</option>
+          <option value="medium">适度生动口语润色</option>
+          <option value="none">不改字，仅核对角色</option>
+        </select>
+        <button class="btn btn-ai" id="btnRunLlmEnhance">🤖 DeepSeek 核对 &amp; 润色</button>
+      </div>
+
+      <div class="script-bar-right">
+        <button class="btn btn-accent" id="btnSendToPool" title="将已勾选审核好的台词送入画布右侧台词池，边翻图边手动决定哪张图嵌哪句">✅ 审核完成 → 进入画布逐张嵌字</button>
+        <button class="btn btn-ghost btn-sm" id="btnApplyToImages" title="仅当图片与分镜号严格 1:1 对应时使用的旧批量填充模式">⚡ 按镜号1:1批量填充</button>
+      </div>
+    </div>
+
+    <!-- 角色配色条 -->
+    <div class="script-roles-bar">
+      <span class="bar-label">🎨 角色配色（心理独白自动同色 · 含背景/时间第三色）：</span>
+      <div class="script-roles-chips" id="scriptRolesChips"></div>
+      <button class="btn btn-xs" id="btnAddRoleScript">+ 新增角色</button>
+    </div>
+
+    <!-- 筛选与批量审核快捷条 -->
+    <div class="script-filter-bar">
+      <div class="filter-left">
+        <input type="text" id="scriptSearchInput" class="input-search" placeholder="搜索台词 / 角色 / 镜号..." />
+        <select id="scriptRoleFilter" class="select-sm">
+          <option value="all">全部角色</option>
+        </select>
+        <select id="scriptKindFilter" class="select-sm">
+          <option value="all">全部类型</option>
+          <option value="dialogue">仅表层对话</option>
+          <option value="inner">仅心理独白</option>
+          <option value="narration">仅背景/时间</option>
+          <option value="enabled">仅已勾选</option>
+          <option value="needs_check">仅待核对</option>
+        </select>
+      </div>
+      <div class="filter-right">
+        <span class="muted" id="scriptStatsText">共 0 条 · 已勾选 0 条</span>
+        <button class="btn btn-xs" id="btnCheckAllDialogue">全选对话</button>
+        <button class="btn btn-xs" id="btnToggleAllNarration">全选/取消背景时间</button>
+        <button class="btn btn-xs" id="btnUseAllPolished">全切润色稿</button>
+        <button class="btn btn-xs" id="btnUseAllRaw">全切原文</button>
+        <button class="btn btn-xs btn-primary" id="btnAddManualItem">+ 手动加一条</button>
+      </div>
+    </div>
+
+    <!-- 审核表格主体 -->
+    <div class="script-table-wrap">
+      <table class="script-table">
+        <thead>
+          <tr>
+            <th style="width:44px;text-align:center;"><input type="checkbox" id="chkSelectAllVisible" title="全选当前筛选结果" /></th>
+            <th style="width:155px;">分镜号 / 已嵌状态</th>
+            <th style="width:155px;">角色 / 类型</th>
+            <th>嵌字正文（可直接修改 · 支持原文 / AI润色切换对比）</th>
+            <th style="width:120px;text-align:center;">操作</th>
+          </tr>
+        </thead>
+        <tbody id="scriptTableBody">
+          <tr>
+            <td colspan="5" class="table-empty">
+              请点击左上角「📄 导入文档」加载你的分镜表（如 <code>.md</code> / <code>.txt</code>），<br/>
+              系统会先用本地引擎秒级拆分镜号、角色、心理独白与背景时间，再按需调用 DeepSeek 校对润色。
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+
+  <!-- ==================== 弹窗：API 设置 ==================== -->
+  <div class="modal-mask hidden" id="modalApi">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>⚙️ 文本大模型 API 设置（DeepSeek / OpenAI 兼容）</h3>
+        <button class="icon-btn" data-close="modalApi">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-top:0;">仅用于文档台词解析校对与轻度润色；图像找位为 100% 纯本地算法，不产生视觉 API 费用。</p>
+        <div class="preset-row">
+          <button class="btn btn-xs" id="btnPresetDeepseek">填入 DeepSeek 官方</button>
+          <button class="btn btn-xs" id="btnPresetSilicon">填入硅基流动</button>
+        </div>
+        <div class="form-col">
+          <label>API Base URL（到 /v1）</label>
+          <input type="text" id="apiBaseInput" placeholder="https://api.deepseek.com/v1" />
+        </div>
+        <div class="form-col">
+          <label>API Key</label>
+          <input type="password" id="apiKeyInput" placeholder="sk-..." />
+        </div>
+        <div class="form-col">
+          <label>模型名称（Model）</label>
+          <input type="text" id="apiModelInput" placeholder="deepseek-chat" />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="modalApi">取消</button>
+        <button class="btn btn-primary" id="btnSaveApiConfig">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗：粘贴脚本文本 ==================== -->
+  <div class="modal-mask hidden" id="modalPaste">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>📋 直接粘贴分镜表 / 台词文本</h3>
+        <button class="icon-btn" data-close="modalPaste">✕</button>
+      </div>
+      <div class="modal-body">
+        <textarea id="pasteScriptTextarea" rows="14" placeholder="把分镜总表或对话剧本直接粘贴在这里..."></textarea>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="modalPaste">取消</button>
+        <button class="btn btn-primary" id="btnConfirmPasteScript">开始本地解析</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗：异步任务进度 ==================== -->
+  <div class="modal-mask hidden" id="modalProgress">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3 id="progressTitle">处理中...</h3>
+      </div>
+      <div class="modal-body">
+        <div class="progress-track">
+          <div class="progress-bar" id="progressBar" style="width:0%"></div>
+        </div>
+        <div class="progress-msg" id="progressMsg">正在初始化...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗：双击画布快速改字 ==================== -->
+  <div class="modal-mask hidden" id="modalQuickEdit">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3>✏️ 快速修改嵌字内容</h3>
+        <button class="icon-btn" data-close="modalQuickEdit">✕</button>
+      </div>
+      <div class="modal-body">
+        <textarea id="quickEditTextarea" rows="4"></textarea>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="modalQuickEdit">取消</button>
+        <button class="btn btn-primary" id="btnConfirmQuickEdit">确定 (Ctrl+Enter)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast 轻提示容器 -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

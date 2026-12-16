@@ -1,0 +1,35 @@
+# Python & 虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.venv-build/
+venv/
+env/
+
+# 私人配置（含本地路径与 API Key，切勿提交！）
+censor_studio/censor_studio_config.json
+*.cstudio.json
+
+# 大体积压缩包与临时目录
+*.zip
+*.tar.gz
+*.7z
+censor_studio/_cu128_tmp/
+censor_studio/_smoke_out/
+censor_studio/build/
+censor_studio/build_tmp/
+censor_studio/dist/
+
+# 大体积模型权重（请使用 censor_studio/download_models.py 一键下载）
+censor_studio/models/*.pt
+censor_studio/models/upscalers/*.safetensors
+censor_studio/models/upscalers/*.pth
+censor_studio/models/upscalers/*.pt
+censor_studio/models/upscalers/*.ckpt
+
+# 旧版废弃文件与系统垃圾
+censor_studio/app.py
+.DS_Store
+Thumbs.db
+desktop.ini

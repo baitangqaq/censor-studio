@@ -1,0 +1,19 @@
+# 基础核心依赖（Web 后端零重框架依赖，基于 Python 标准库 ThreadingHTTPServer）
+numpy>=1.26.0
+opencv-python>=4.9.0
+pillow>=10.0.0
+requests>=2.31.0
+
+# 2x 超分高清放大（Spandrel 通用加载器，兼容 OpenModelDB 全系模型）
+spandrel>=0.4.0
+safetensors>=0.4.0
+einops>=0.7.0
+
+# 可选：YOLO 自动打码辅助
+ultralytics>=8.2.0
+
+# PyTorch 请按你的硬件单独安装：
+#   NVIDIA RTX 显卡 (推荐 CUDA 12.8):
+#     pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+#   仅 CPU:
+#     pip install torch torchvision
