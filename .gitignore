@@ -16,6 +16,8 @@ censor_studio/censor_studio_config.json
 *.zip
 *.tar.gz
 *.7z
+censor_studio/dataset/
+dataset_export_*.zip
 censor_studio/_cu128_tmp/
 censor_studio/_smoke_out/
 censor_studio/build/
