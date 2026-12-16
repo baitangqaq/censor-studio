@@ -29,7 +29,7 @@
 
     <div class="top-right">
       <button class="btn btn-ghost" id="btnLoadProject" title="加载 .cstudio.json 工程">📂 读工程</button>
-      <button class="btn btn-ghost" id="btnSaveProject" title="保存当前进度为工程文件">💾 存工程</button>
+      <button class="btn btn-ghost" id="btnSaveProject" title="保存顺序、字框与打码层，请一并保留同名 .assets 目录">💾 存工程</button>
       <button class="btn btn-ghost" id="btnApiSettings" title="配置 DeepSeek / OpenAI 兼容文本 API">⚙️ API设置</button>
       <button class="btn btn-accent" id="btnBatchExportTop" title="批量导出整套成图">🚀 批量导出</button>
     </div>
@@ -194,6 +194,11 @@
         </div>
 
         <div class="card">
+          <div class="form-col">
+            <label for="undoBudget">打码撤销内存预算（MiB）</label>
+            <input type="number" min="0" step="1" id="undoBudget" value="0" />
+            <small class="muted">0 不限制。超出时转存临时文件，仍保留每图 25 步。</small>
+          </div>
           <div class="card-title">画笔与涂抹参数 <small class="muted">([ / ] 调粗细)</small></div>
           <div class="slider-row">
             <label>画笔半径 <b id="brushRadiusVal">32</b> px</label>

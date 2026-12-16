@@ -10,6 +10,7 @@ env/
 # 私人配置（含本地路径与 API Key，切勿提交！）
 censor_studio/censor_studio_config.json
 *.cstudio.json
+*.cstudio.json.assets/
 
 # 大体积压缩包与临时目录
 *.zip

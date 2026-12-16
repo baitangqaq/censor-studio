@@ -78,11 +78,29 @@
     return data;
   }
 
-  async function apiPost(url, body = {}) {
+  // 编辑请求按触发顺序提交。切图、保存和调序共用同一个等待点。
+  const pendingEdits = new Set();
+  let editTail = Promise.resolve();
+  let selectionId = 0;
+  let bitmapId = 0;
+  let savingSingle = false;
+
+  function apiPost(url, body = {}) {
+    const payload = JSON.stringify({ ...body, epoch: body.epoch ?? app.epoch });
+    if (!url.startsWith("/api/censor/") && !url.startsWith("/api/boxes/") &&
+        url !== "/api/config" && url !== "/api/roles") return postJson(url, payload);
+    const job = editTail.then(() => postJson(url, payload));
+    pendingEdits.add(job);
+    const done = () => pendingEdits.delete(job);
+    editTail = job.then(done, done);
+    return job;
+  }
+
+  async function postJson(url, payload) {
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: payload,
     });
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
@@ -224,6 +242,7 @@
 
   function applyGlobalState(state, preserveSelection = false) {
     const folderChanged = (state.folder || "") !== app.folder || (state.images || []).length !== app.images.length;
+    app.epoch = state.epoch;
     app.folder = state.folder || "";
     app.images = state.images || [];
     app.roles = state.roles || [];
@@ -278,6 +297,7 @@
     $("solidColorRow").classList.toggle("hidden", (c.effect || "mosaic") !== "solid");
     $("solidColorInput").value = c.solid_color || "#000000";
 
+    $("undoBudget").value = c.undo_budget_mb || 0;
     $("brushRadiusSlider").value = c.brush_radius || 32;
     $("brushRadiusVal").textContent = c.brush_radius || 32;
     $("brushFeatherSlider").value = c.brush_feather ?? 4;
@@ -347,7 +367,7 @@
 
   function saveConfigPatch(patch) {
     Object.assign(app.config, patch);
-    apiPost("/api/config", patch).catch(() => {});
+    apiPost("/api/config", patch).catch(e => toast("设置提交失败：" + e.message, "error"));
   }
 
   // -------------------- 视图切换 --------------------
@@ -383,7 +403,7 @@
 
   async function applyReorder(newOrder) {
     if (!app.images.length) return;
-    await flushBoxesSave();
+    if (!await flushEdits()) return;
     try {
       const oldCur = app.curIdx;
       const oldSelected = new Set(app.exportSelected);
@@ -572,10 +592,11 @@
 
   async function selectImage(idx, keepZoom = false) {
     if (idx < 0 || idx >= app.images.length) return;
-    // 先立即刷存上一张未落盘的字框改动
-    await flushBoxesSave();
+    if (!await flushEdits()) return;
+    const request = ++selectionId;
 
     app.curIdx = idx;
+    app.curImgEl = null;
     app.selectedBoxIdx = -1;
     app.realPreviewMode = false;
     $("realPreviewBanner").classList.add("hidden");
@@ -592,6 +613,7 @@
 
     try {
       const meta = await apiGet(`/api/image_meta/${idx}`);
+      if (request !== selectionId) return;
       app.imgW = meta.width;
       app.imgH = meta.height;
       app.boxes = meta.boxes || [];
@@ -599,6 +621,7 @@
       app.images[idx].box_count = app.boxes.length;
 
       await loadCurrentImageBitmap(meta.version, "work");
+      if (request !== selectionId) return;
       if (!keepZoom) fitImageToViewport();
       renderCanvas();
       renderSelectedBoxPanel();
@@ -613,10 +636,12 @@
   }
 
   function loadCurrentImageBitmap(version, layer = "work") {
+    const request = ++bitmapId;
+    const selected = selectionId;
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
-        app.curImgEl = img;
+        if (request === bitmapId && selected === selectionId) app.curImgEl = img;
         resolve(img);
       };
       img.onerror = () => reject(new Error("图像解码失败"));
@@ -1143,8 +1168,7 @@
             app.strokePoints = [];
             if (res.ok) {
               pushCensorUndo(app.tool === "eraser" ? "橡皮擦" : "涂抹打码");
-              app.images[app.curIdx].version = res.version;
-              app.images[app.curIdx].censored = true;
+              applyEditStatus(app.curIdx, res);
               await loadCurrentImageBitmap(res.version, "work");
               updateImageListItemMeta(app.curIdx);
             }
@@ -1181,8 +1205,7 @@
             });
             if (res.ok) {
               pushCensorUndo("框选打码");
-              app.images[app.curIdx].version = res.version;
-              app.images[app.curIdx].censored = true;
+              applyEditStatus(app.curIdx, res);
               await loadCurrentImageBitmap(res.version, "work");
               updateImageListItemMeta(app.curIdx);
             }
@@ -1289,8 +1312,15 @@
     updateUndoButtonTooltip();
   }
 
+  function applyEditStatus(idx, res) {
+    Object.assign(app.images[idx], { version: res.version, censored: res.censored, exported: false });
+  }
+
   function pushCensorUndo(label = "打码") {
     if (app.curIdx < 0) return;
+    // 后端按图保留 25 步，前端不再引用已淘汰的第 26 步。
+    const same = app.globalHistory.filter(op => op.type === "censor" && op.imgIdx === app.curIdx);
+    if (same.length >= 25) app.globalHistory.splice(app.globalHistory.indexOf(same[0]), 1);
     app.globalHistory.push({
       type: "censor",
       imgIdx: app.curIdx,
@@ -1346,30 +1376,38 @@
   function scheduleBoxesSave() {
     if (app.curIdx < 0) return;
     app.images[app.curIdx].box_count = app.boxes.length;
+    app.images[app.curIdx].exported = false;
     updateImageListItemMeta(app.curIdx);
     $("statusMeta").textContent = `${app.imgW} × ${app.imgH} px · ${app.boxes.length} 个字框`;
+    app.boxesDirty = true;
     clearTimeout(app.boxesSaveTimer);
-    const targetIdx = app.curIdx;
-    const payload = JSON.parse(JSON.stringify(app.boxes));
-    app.boxesSaveTimer = setTimeout(() => {
-      apiPost(`/api/boxes/${targetIdx}`, { boxes: payload })
-        .then((res) => {
-          if (res && res.placed_map) {
+    app.boxesSaveTimer = setTimeout(flushEdits, 280);
+  }
+
+  async function flushEdits() {
+    clearTimeout(app.boxesSaveTimer);
+    app.boxesSaveTimer = null;
+    try {
+      if (app.boxesDirty && app.curIdx >= 0) {
+        const idx = app.curIdx;
+        app.boxesDirty = false;
+        try {
+          const res = await apiPost(`/api/boxes/${idx}`, { boxes: app.boxes });
+          if (res.placed_map) {
             app.placedMap = res.placed_map;
             renderPoolPanel();
           }
-        })
-        .catch(() => {});
-    }, 280);
-  }
-
-  async function flushBoxesSave() {
-    if (app.boxesSaveTimer && app.curIdx >= 0) {
-      clearTimeout(app.boxesSaveTimer);
-      app.boxesSaveTimer = null;
-      try {
-        await apiPost(`/api/boxes/${app.curIdx}`, { boxes: app.boxes });
-      } catch (_) {}
+        } catch (e) {
+          app.boxesDirty = true;  // 下一次保存重试，禁止带着未提交的字框翻页。
+          throw e;
+        }
+      }
+      while (pendingEdits.size) await Promise.all([...pendingEdits]);
+      if (app.boxesDirty) return flushEdits();
+      return true;
+    } catch (e) {
+      toast("编辑尚未提交，操作已停止：" + e.message, "error");
+      return false;
     }
   }
 
@@ -1721,7 +1759,7 @@
       return;
     }
     if (!itemIds || !itemIds.length) return;
-    await flushBoxesSave();
+    if (!await flushEdits()) return;
     try {
       pushBoxUndo(itemIds.length > 1 ? `整镜嵌字(${itemIds.length}条)` : "嵌字");
       const res = await apiPost("/api/boxes/place_items", {
@@ -1732,6 +1770,7 @@
         app.boxes = res.boxes || [];
         app.placedMap = res.placed_map || app.placedMap;
         app.selectedBoxIdx = app.boxes.length - 1;
+        app.images[app.curIdx].exported = false;
         app.images[app.curIdx].box_count = app.boxes.length;
         updateImageListItemMeta(app.curIdx);
         renderSelectedBoxPanel();
@@ -1748,7 +1787,7 @@
   }
 
   async function unplaceScriptItem(sid) {
-    await flushBoxesSave();
+    if (!await flushEdits()) return;
     try {
       const res = await apiPost("/api/boxes/unplace_item", { script_item_id: sid });
       if (res.ok) {
@@ -1764,6 +1803,7 @@
         // 更新左侧列表字数角标
         (res.affected || []).forEach((imgIdx) => {
           if (app.images[imgIdx]) {
+            app.images[imgIdx].exported = false;
             app.images[imgIdx].box_count = Math.max(0, (app.images[imgIdx].box_count || 1) - 1);
             updateImageListItemMeta(imgIdx);
           }
@@ -2170,26 +2210,41 @@
   }
 
   async function saveSingleImage(goNext = false) {
-    if (app.curIdx < 0) return;
-    await flushBoxesSave();
-    if (!app.config.output_dir) {
-      toast("请先在右侧「保存 & 水印」设置输出文件夹", "warn");
-      switchRightTab("export");
+    if (app.curIdx < 0 || savingSingle) return;
+    if (app.isDrawing || app.boxDragMode) {
+      toast("请先完成当前笔画或拖动，再保存", "warn");
       return;
     }
+    const idx = app.curIdx;
+    const epoch = app.epoch;
+    savingSingle = true;
     try {
-      const res = await apiPost("/api/export/single", { idx: app.curIdx });
+      if (!await flushEdits() || epoch !== app.epoch) return;
+      if (!app.config.output_dir) {
+        toast("请先在右侧「导出」设置输出文件夹", "warn");
+        switchRightTab("export");
+        return;
+      }
+      const image = app.images[idx];
+      const version = image.version;
+      const boxes = JSON.stringify(app.boxes);
+      const res = await apiPost("/api/export/single", { idx, epoch });
+      if (image !== app.images[idx]) return;
       app.config.name_counter = res.next_counter;
       $("nameCounterInput").value = res.next_counter;
-      app.images[app.curIdx].exported = true;
-      updateImageListItemMeta(app.curIdx);
+      const current = image.version === version && !pendingEdits.size &&
+        (idx !== app.curIdx || boxes === JSON.stringify(app.boxes));
+      image.exported = current;
+      updateImageListItemMeta(idx);
       updateNamePreview();
       toast(`已保存：${res.saved_path.split(/[\\/]/).pop()}`, "success", 2000);
-      if (goNext && app.curIdx < app.images.length - 1) {
+      if (goNext && current && idx === app.curIdx && idx < app.images.length - 1) {
         selectImage(app.curIdx + 1);
       }
     } catch (e) {
       toast(`保存失败: ${e.message}`, "error");
+    } finally {
+      savingSingle = false;
     }
   }
 
@@ -2204,7 +2259,7 @@
       toast("请先在左侧列表勾选至少一张要导出的图片！", "warn", 3000);
       return;
     }
-    await flushBoxesSave();
+    if (!await flushEdits()) return;
     if (!app.config.output_dir) {
       const pick = await apiPost("/api/pick_folder", { title: "选择批量导出目标文件夹" });
       if (!pick.path) return;
@@ -2219,6 +2274,7 @@
       const start = await apiPost("/api/export/batch", {
         output_dir: app.config.output_dir,
         indices: selectedIndices,
+        epoch: app.epoch,
         auto_renumber: autoRenumber,
         upscale_enabled: doUpscale,
         upscale_model: upModel,
@@ -2242,7 +2298,7 @@
 
   // -------------------- 撤销（支持隔图全局撤销）/ 重置 / YOLO / 真机预览 --------------------
   async function performUndo() {
-    await flushBoxesSave();
+    if (!await flushEdits()) return;
 
     // 优先走全局跨图撤销栈（切图后仍可直接撤回上一张图的嵌字或打码！）
     if (app.globalHistory.length > 0) {
@@ -2255,6 +2311,7 @@
             app.placedMap = res.placed_map;
           }
           if (app.images[op.imgIdx]) {
+            app.images[op.imgIdx].exported = false;
             app.images[op.imgIdx].box_count = op.prevBoxes.length;
             updateImageListItemMeta(op.imgIdx);
           }
@@ -2278,7 +2335,7 @@
           const res = await apiPost("/api/censor/undo", { idx: op.imgIdx });
           if (res.ok) {
             if (app.images[op.imgIdx]) {
-              app.images[op.imgIdx].version = res.version;
+              applyEditStatus(op.imgIdx, res);
               updateImageListItemMeta(op.imgIdx);
             }
             if (op.imgIdx === app.curIdx) {
@@ -2302,7 +2359,7 @@
       try {
         const res = await apiPost("/api/censor/undo", { idx: app.curIdx });
         if (res.ok) {
-          app.images[app.curIdx].version = res.version;
+          applyEditStatus(app.curIdx, res);
           await loadCurrentImageBitmap(res.version, "work");
           updateImageListItemMeta(app.curIdx);
           renderCanvas();
@@ -2325,16 +2382,15 @@
         conf: Number(app.config.conf || 0.55),
         classes: app.config.classes || {},
       });
-      if (res.applied > 0) {
+      if (res.changed) {
         pushCensorUndo("自动打码");
-        app.images[app.curIdx].version = res.version;
-        app.images[app.curIdx].censored = true;
+        applyEditStatus(app.curIdx, res);
         await loadCurrentImageBitmap(res.version, "work");
         updateImageListItemMeta(app.curIdx);
         renderCanvas();
         toast(`YOLO 自动打码完成：命中 ${res.applied} 处`, "success");
       } else {
-        toast("YOLO 未检测到启用类别的区域，可用画笔手动涂抹", "info");
+        toast(res.applied ? "检测结果未改变画面" : "YOLO 未检测到启用类别的区域，可用画笔手动涂抹", "info");
       }
       setStatus("就绪");
     } catch (e) {
@@ -2352,7 +2408,7 @@
       renderCanvas();
       return;
     }
-    await flushBoxesSave();
+    if (!await flushEdits()) return;
     setStatus("正在用后端引擎生成真实高清预览...");
     try {
       await loadCurrentImageBitmap(Date.now(), "composed");
@@ -2379,6 +2435,7 @@
       try {
         const pick = await apiPost("/api/pick_folder", { title: "选择图包文件夹" });
         if (!pick.path) return;
+        if (!await flushEdits()) return;
         const st = await apiPost("/api/open_folder", { folder: pick.path, sort_mode: $("sortSelect").value });
         app.globalHistory = [];
         app.listEpoch += 1;
@@ -2424,6 +2481,7 @@
     // 排序
     $("sortSelect").addEventListener("change", async (e) => {
       try {
+        if (!await flushEdits()) return;
         const oldCur = app.curIdx;
         const oldSel = new Set(app.exportSelected);
         const st = await apiPost("/api/sort", { sort_mode: e.target.value });
@@ -2452,9 +2510,9 @@
       if (app.curIdx < 0) return;
       try {
         const res = await apiPost("/api/censor/reset", { idx: app.curIdx });
+        if (!res.ok) return;
         pushCensorUndo("重置原图");
-        app.images[app.curIdx].version = res.version;
-        app.images[app.curIdx].censored = false;
+        applyEditStatus(app.curIdx, res);
         await loadCurrentImageBitmap(res.version, "work");
         updateImageListItemMeta(app.curIdx);
         renderCanvas();
@@ -2475,9 +2533,11 @@
         toast("当前图没有字框可排布", "warn");
         return;
       }
-      await flushBoxesSave();
+      if (!await flushEdits()) return;
       try {
         pushBoxUndo();
+        app.images[app.curIdx].exported = false;
+        updateImageListItemMeta(app.curIdx);
         const res = await apiPost("/api/boxes/auto_layout", { idx: app.curIdx });
         app.boxes = res.boxes || [];
         renderSelectedBoxPanel();
@@ -2522,6 +2582,11 @@
       });
     });
     $("solidColorInput").addEventListener("input", (e) => saveConfigPatch({ solid_color: e.target.value }));
+    $("undoBudget").addEventListener("change", (e) => {
+      const mb = Math.max(0, Math.floor(Number(e.target.value) || 0));
+      e.target.value = mb;
+      saveConfigPatch({ undo_budget_mb: mb });
+    });
     $("brushRadiusSlider").addEventListener("input", (e) => {
       const v = Number(e.target.value);
       $("brushRadiusVal").textContent = v;
@@ -2629,7 +2694,7 @@
         toast("请先打开一张图片", "warn");
         return;
       }
-      await flushBoxesSave();
+      if (!await flushEdits()) return;
       const model = $("upscaleModelSelect").value || "";
       setStatus("正在用本地 AI 模型执行 2× 高清放大预览，请稍候...");
       toast("正在生成 2× 放大对比预览...", "info", 2000);
@@ -2710,22 +2775,28 @@
 
     // 工程保存与加载
     $("btnSaveProject").addEventListener("click", async () => {
-      await flushBoxesSave();
+      if (!await flushEdits()) return;
       try {
         const res = await apiPost("/api/project/save", {});
-        if (res.ok) toast(`工程已保存：${res.path}`, "success");
+        if (res.ok) toast(`工程已保存：${res.path}，请一并保留同名 .assets 目录（如有）`, "success", 5000);
       } catch (e) {
         toast(`保存工程失败: ${e.message}`, "error");
       }
     });
     $("btnLoadProject").addEventListener("click", async () => {
       try {
+        if (!await flushEdits()) return;
         const res = await apiPost("/api/project/load", {});
         if (res.ok && res.state) {
+          app.globalHistory = [];
+          app.exportSelected.clear();
+          app.listEpoch += 1;
+          updateUndoButtonTooltip();
           applyGlobalState(res.state);
           await loadScriptFromServer();
           if (app.images.length) selectImage(0);
-          toast("工程已恢复！", "success");
+          if (res.legacy) toast("旧工程没有打码层和手动顺序，请核对字框位置", "warn", 6000);
+          else toast("工程已恢复！", "success");
         }
       } catch (e) {
         toast(`加载工程失败: ${e.message}`, "error");

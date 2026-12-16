@@ -25,6 +25,7 @@ import urllib.parse
 import uuid
 import webbrowser
 from collections import OrderedDict
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +34,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+import editor_history
+import project_files
 import brush_censor
 import censor_core as core
 import script_parser
@@ -99,6 +102,7 @@ DEFAULT_WEB_CONFIG: dict[str, Any] = {
     "text_stroke": True,
     "text_align": "center",
     # Web 工作台扩展项
+    "undo_budget_mb": 0,  # 0 表示不限，正数只控制内存驻留量
     "brush_radius": 32,
     "brush_feather": 4,
     "solid_color": "#000000",
@@ -165,6 +169,19 @@ def _format_output_filename(template: str, orig_path: Path, counter: int, ext: s
     return f"{out}.{ext}"
 
 
+@dataclass
+class OutputSnapshot:
+    epoch: int
+    version: int
+    source: Path
+    work: np.ndarray
+    boxes: list
+    roles: dict
+    config: dict
+    font: str
+    watermark: np.ndarray | None
+
+
 class StudioState:
     """工作台全局会话状态（线程安全）。"""
 
@@ -172,6 +189,8 @@ class StudioState:
         self.lock = threading.RLock()
         self.config: dict[str, Any] = dict(DEFAULT_WEB_CONFIG)
         self._load_config()
+        if not isinstance(self.config["undo_budget_mb"], int):
+            self.config["undo_budget_mb"] = 0
 
         self.folder: str = ""
         self.files: list[Path] = []
@@ -182,7 +201,9 @@ class StudioState:
         self._orig_cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._work_cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._work_disk: dict[int, Path] = {}
-        self._undo_stacks: dict[int, list[bytes]] = {}  # 存 PNG 压缩字节，省内存且极快
+        self.history = editor_history.History(self._tmp_dir)
+        self.export_lock = threading.Lock()
+        self.file_epoch = 0
         self._image_versions: dict[int, int] = {}
         self._thumb_cache: OrderedDict[int, bytes] = OrderedDict()
         self._exported_indices: set[int] = set()
@@ -273,13 +294,20 @@ class StudioState:
             arr.sort()
         return out
 
-    def open_folder(self, folder: str, sort_mode: str | None = None) -> dict[str, Any]:
+    def open_folder(self, folder: str, sort_mode: str | None = None, *, names: list[str] | None = None) -> dict[str, Any]:
         p = Path(folder)
         if not p.is_dir():
             raise ValueError(f"文件夹不存在: {folder}")
         files = [f for f in p.iterdir() if f.is_file() and f.suffix.lower() in core.IMAGE_EXTS]
         mode = sort_mode or self.config.get("sort_mode", "name")
-        files = self._sort_file_list(files, mode)
+        if names is None:
+            files = self._sort_file_list(files, mode)
+        else:
+            by_name = {f.name: f for f in files}
+            for name in names:
+                if name not in by_name:
+                    raise ValueError(f"工程引用的原图缺失：{name}")
+            files = [by_name[name] for name in names]
 
         with self.lock:
             self.folder = str(p)
@@ -290,8 +318,14 @@ class StudioState:
             self.dims.clear()
             self._orig_cache.clear()
             self._work_cache.clear()
+            for path in self._work_disk.values():
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             self._work_disk.clear()
-            self._undo_stacks.clear()
+            self.history.clear()
+            self.file_epoch += 1
             self._image_versions.clear()
             self._thumb_cache.clear()
             self._exported_indices.clear()
@@ -311,20 +345,17 @@ class StudioState:
             n = len(self.files)
             if len(new_order) != n or sorted(new_order) != list(range(n)):
                 raise ValueError("无效的图片排序序列")
-            # 先把内存里所有打码修改落盘，防止清空缓存丢失
-            for k, img in list(self._work_cache.items()):
-                self._persist_work_locked(k, img)
-
+            self.file_epoch += 1
             mapping = {old_i: new_i for new_i, old_i in enumerate(new_order)}
             self.files = [self.files[old_i] for old_i in new_order]
             self.dims = {mapping[k]: v for k, v in self.dims.items() if k in mapping}
             self.text_boxes = {mapping[k]: v for k, v in self.text_boxes.items() if k in mapping}
             self._work_disk = {mapping[k]: v for k, v in self._work_disk.items() if k in mapping}
-            self._undo_stacks = {mapping[k]: v for k, v in self._undo_stacks.items() if k in mapping}
+            self.history.stacks = {mapping[k]: v for k, v in self.history.stacks.items() if k in mapping}
             self._image_versions = {mapping[k]: v for k, v in self._image_versions.items() if k in mapping}
             self._exported_indices = {mapping[k] for k in self._exported_indices if k in mapping}
-            self._orig_cache.clear()
-            self._work_cache.clear()
+            self._orig_cache = OrderedDict((mapping[k], img) for k, img in self._orig_cache.items())
+            self._work_cache = OrderedDict((mapping[k], img) for k, img in self._work_cache.items())
             self._thumb_cache.clear()
 
             summary = self.get_summary()
@@ -360,6 +391,7 @@ class StudioState:
                     "version": self._image_versions.get(i, 0),
                 })
             return {
+                "epoch": self.file_epoch,
                 "folder": self.folder,
                 "count": len(self.files),
                 "images": img_list,
@@ -389,102 +421,88 @@ class StudioState:
                 self._orig_cache.move_to_end(idx)
                 return self._orig_cache[idx]
             path = self.files[idx]
-        img = core.read_image_bgr(path)
-        with self.lock:
+            img = core.read_image_bgr(path)
             self.dims[idx] = (img.shape[1], img.shape[0])
             self._orig_cache[idx] = img
             while len(self._orig_cache) > 12:
                 self._orig_cache.popitem(last=False)
             return img
 
-    def get_work(self, idx: int, create_if_missing: bool = False) -> np.ndarray:
+    def get_work(self, idx: int) -> np.ndarray:
+        # 已发布的工作图只读。编辑在副本上进行，预览和导出可安全持有旧版本。
         with self.lock:
             if idx in self._work_cache:
                 self._work_cache.move_to_end(idx)
                 return self._work_cache[idx]
-            disk_p = self._work_disk.get(idx)
-        if disk_p and disk_p.exists():
-            img = core.read_image_bgr(disk_p)
-            with self.lock:
-                self._work_cache[idx] = img
-                while len(self._work_cache) > 10:
-                    ev_idx, ev_img = self._work_cache.popitem(last=False)
-                    self._persist_work_locked(ev_idx, ev_img)
-                return img
-        orig = self.get_orig(idx)
-        if not create_if_missing:
-            return orig
-        work = orig.copy()
-        with self.lock:
-            self._work_cache[idx] = work
-            while len(self._work_cache) > 10:
-                ev_idx, ev_img = self._work_cache.popitem(last=False)
-                self._persist_work_locked(ev_idx, ev_img)
-            return work
+            if idx not in self._work_disk:
+                return self.get_orig(idx)
+            img = core.read_image_bgr(self._work_disk[idx])
+            self._cache_work(idx, img)
+            return img
 
-    def _persist_work_locked(self, idx: int, img: np.ndarray) -> None:
-        # 使用稳定独立路径，调换图片顺序后永不写串磁盘临时文件
-        p = self._work_disk.get(idx)
-        if p is None:
-            p = self._tmp_dir / f"work_{uuid.uuid4().hex[:12]}.png"
-        ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if ok:
-            p.write_bytes(buf.tobytes())
-            self._work_disk[idx] = p
+    def _cache_work(self, idx: int, img: np.ndarray) -> None:
+        # 磁盘映射只指向最新版本。只在淘汰尚未落盘的工作图时编码。
+        if idx not in self._work_cache and len(self._work_cache) >= 10:
+            old = next(iter(self._work_cache))
+            if old not in self._work_disk:
+                path = self._tmp_dir / f"work_{uuid.uuid4().hex}.png"
+                core.write_image(self._work_cache[old], path)
+                self._work_disk[old] = path
+            del self._work_cache[old]
+        self._work_cache[idx] = img
+        self._work_cache.move_to_end(idx)
 
-    def push_undo(self, idx: int) -> None:
-        img = self.get_work(idx, create_if_missing=False)
-        ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if not ok:
-            return
-        with self.lock:
-            stk = self._undo_stacks.setdefault(idx, [])
-            stk.append(buf.tobytes())
-            if len(stk) > 25:
-                del stk[0]
-
-    def bump_version(self, idx: int) -> int:
-        with self.lock:
-            v = self._image_versions.get(idx, 0) + 1
-            self._image_versions[idx] = v
-            self._thumb_cache.pop(idx, None)
-            if idx in self._work_cache:
-                self._persist_work_locked(idx, self._work_cache[idx])
-            return v
-
-    def undo_censor(self, idx: int) -> tuple[bool, int]:
-        with self.lock:
-            stk = self._undo_stacks.get(idx)
-            if not stk:
-                return False, self._image_versions.get(idx, 0)
-            raw = stk.pop()
-        arr = np.frombuffer(raw, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            return False, self._image_versions.get(idx, 0)
-        with self.lock:
-            self._work_cache[idx] = img
-            self._persist_work_locked(idx, img)
-            v = self._image_versions.get(idx, 0) + 1
-            self._image_versions[idx] = v
-            self._thumb_cache.pop(idx, None)
-            return True, v
-
-    def reset_censor(self, idx: int) -> int:
-        self.push_undo(idx)
-        orig = self.get_orig(idx)
-        with self.lock:
+    def _publish(self, idx: int, img: np.ndarray) -> None:
+        if np.array_equal(img, self.get_orig(idx)):
             self._work_cache.pop(idx, None)
-            disk_p = self._work_disk.pop(idx, None)
-            if disk_p and disk_p.exists():
-                try:
-                    disk_p.unlink()
-                except Exception:
-                    pass
-            v = self._image_versions.get(idx, 0) + 1
-            self._image_versions[idx] = v
-            self._thumb_cache.pop(idx, None)
-            return v
+        else:
+            self._cache_work(idx, img)
+        old = self._work_disk.pop(idx, None)
+        if old:
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass  # 会话退出时统一清理
+        self._image_versions[idx] = self._image_versions.get(idx, 0) + 1
+        self._thumb_cache.pop(idx, None)
+        self._exported_indices.discard(idx)
+
+    def _check_epoch(self, epoch: int | None) -> None:
+        if epoch is not None and self.file_epoch != epoch:
+            raise ValueError("图包或顺序已改变，请刷新页面后重试")
+
+    def edit(self, idx: int, operation, epoch: int | None = None) -> dict[str, Any]:
+        with self.lock:
+            self._check_epoch(epoch)
+            before = self.get_work(idx)
+            after = before.copy()
+            operation(after)
+            patch = editor_history.difference(before, after)
+            if patch is not None:
+                self._publish(idx, after)
+                self.history.push(idx, patch, self.config["undo_budget_mb"])
+            return self._edit_status(idx, patch is not None)
+
+    def _edit_status(self, idx: int, changed: bool) -> dict[str, Any]:
+        return {"ok": changed, "version": self._image_versions.get(idx, 0),
+                "censored": idx in self._work_cache or idx in self._work_disk,
+                "can_undo": bool(self.history.stacks.get(idx))}
+
+    def undo_censor(self, idx: int, epoch: int | None = None) -> dict[str, Any]:
+        with self.lock:
+            self._check_epoch(epoch)
+            stack = self.history.stacks.get(idx)
+            if not stack:
+                return self._edit_status(idx, False)
+            restored = stack[-1].restore(self.get_work(idx))
+            self._publish(idx, restored)
+            self.history.discard_last(idx)
+            return self._edit_status(idx, True)
+
+    def set_boxes(self, idx: int, boxes: list[dict]) -> None:
+        if boxes != self.text_boxes.get(idx, []):
+            self._exported_indices.discard(idx)
+        self.text_boxes[idx] = boxes
 
     def get_watermark_rgba(self) -> np.ndarray | None:
         wm_path = str(self.config.get("wm_path", "") or "").strip()
@@ -508,15 +526,23 @@ class StudioState:
                 return Path(m["path"])
         return Path(models[0]["path"])
 
-    def compose_for_output(self, idx: int, upscale: bool = False, upscale_model: str | None = None) -> np.ndarray:
-        """合成最终输出图：若开启高清放大，先对底图做 2× AI 超分，再按倍率矢量高清渲染字框与水印！"""
-        work = self.get_work(idx, create_if_missing=False)
-        boxes = copy.deepcopy(self.text_boxes.get(idx, []))
-        rmap = copy.deepcopy(self.roles_map())
-        wm = self.get_watermark_rgba()
+    def snapshot(self, idx: int, epoch: int | None = None) -> OutputSnapshot:
+        with self.lock:
+            self._check_epoch(epoch)
+            return OutputSnapshot(
+                self.file_epoch, self._image_versions.get(idx, 0), self.files[idx],
+                self.get_work(idx), copy.deepcopy(self.text_boxes.get(idx, [])),
+                copy.deepcopy(self.roles_map()), dict(self.config), self.default_font,
+                self.get_watermark_rgba(),
+            )
 
+    def compose_for_output(self, snap: OutputSnapshot, upscale: bool = False,
+                           upscale_model: str | None = None) -> np.ndarray:
+        work = snap.work
+        boxes = copy.deepcopy(snap.boxes)
+        rmap = copy.deepcopy(snap.roles)
         if upscale:
-            mp = self._resolve_upscaler_path(upscale_model)
+            mp = self._resolve_upscaler_path(upscale_model or snap.config.get("upscale_model"))
             if mp is not None:
                 work, sc = self.upscaler.upscale_bgr(work, mp)
                 if sc > 1:
@@ -533,9 +559,9 @@ class StudioState:
             work,
             boxes,
             rmap,
-            self.default_font,
-            watermark_rgba=wm,
-            wm_cfg=self.config,
+            snap.font,
+            watermark_rgba=snap.watermark,
+            wm_cfg=snap.config,
         )
 
     def export_one(
@@ -546,18 +572,23 @@ class StudioState:
         template_override: str | None = None,
         upscale: bool | None = None,
         upscale_model: str | None = None,
+        epoch: int | None = None,
     ) -> Path:
-        do_up = bool(self.config.get("upscale_enabled", False)) if upscale is None else bool(upscale)
-        composed = self.compose_for_output(idx, upscale=do_up, upscale_model=upscale_model)
-        fmt = str(self.config.get("format", "jpg")).lower()
+        snap = self.snapshot(idx, epoch)
+        do_up = bool(snap.config.get("upscale_enabled", False)) if upscale is None else bool(upscale)
+        composed = self.compose_for_output(snap, upscale=do_up, upscale_model=upscale_model)
+        fmt = str(snap.config.get("format", "jpg")).lower()
         ext = "png" if fmt == "png" else "jpg"
-        quality = int(self.config.get("quality", 95))
-        tpl = template_override if template_override is not None else self.config.get("name_template", "{num:3}")
-        fname = _format_output_filename(tpl, self.files[idx], counter, ext)
+        quality = int(snap.config.get("quality", 95))
+        tpl = template_override if template_override is not None else snap.config.get("name_template", "{num:3}")
+        fname = _format_output_filename(tpl, snap.source, counter, ext)
         target = core.unique_path(out_dir / fname)
         core.write_image(composed, target, quality=quality)
         with self.lock:
-            self._exported_indices.add(idx)
+            if (snap.epoch == self.file_epoch
+                    and snap.version == self._image_versions.get(idx, 0)
+                    and snap.boxes == self.text_boxes.get(idx, [])):
+                self._exported_indices.add(idx)
         return target
 
     def create_task(self, title: str) -> str:
@@ -678,12 +709,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                 if layer == "orig":
                     img = STATE.get_orig(idx)
                 elif layer == "composed":
-                    img = STATE.compose_for_output(idx, upscale=False)
+                    img = STATE.compose_for_output(STATE.snapshot(idx), upscale=False)
                 elif layer == "upscaled":
                     m_name = (qs.get("model", [""])[0] or "").strip() or None
-                    img = STATE.compose_for_output(idx, upscale=True, upscale_model=m_name)
+                    img = STATE.compose_for_output(STATE.snapshot(idx), upscale=True, upscale_model=m_name)
                 else:
-                    img = STATE.get_work(idx, create_if_missing=False)
+                    img = STATE.get_work(idx)
                 ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 93])
                 if not ok:
                     self.send_error(500)
@@ -695,10 +726,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                 idx = int(path.split("/")[-1])
                 with STATE.lock:
                     cached = STATE._thumb_cache.get(idx)
+                    stamp = STATE.file_epoch, STATE._image_versions.get(idx, 0)
                 if cached is not None:
                     self._send_bytes(cached, "image/jpeg", cache_control="no-store")
                     return
-                img = STATE.get_work(idx, create_if_missing=False)
+                img = STATE.get_work(idx)
                 h, w = img.shape[:2]
                 tw = 180
                 th = max(1, int(round(h * tw / max(1, w))))
@@ -706,7 +738,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 80])
                 data = buf.tobytes() if ok else b""
                 with STATE.lock:
-                    STATE._thumb_cache[idx] = data
+                    if stamp == (STATE.file_epoch, STATE._image_versions.get(idx, 0)):
+                        STATE._thumb_cache[idx] = data
                     while len(STATE._thumb_cache) > 300:
                         STATE._thumb_cache.popitem(last=False)
                 self._send_bytes(data, "image/jpeg")
@@ -724,7 +757,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                         "name": STATE.files[idx].name,
                         "version": STATE._image_versions.get(idx, 0),
                         "boxes": STATE.text_boxes.get(idx, []),
-                        "can_undo": bool(STATE._undo_stacks.get(idx)),
+                        "can_undo": bool(STATE.history.stacks.get(idx)),
                     })
                 return
 
@@ -804,6 +837,9 @@ class StudioHandler(BaseHTTPRequestHandler):
 
             if path == "/api/config":
                 with STATE.lock:
+                    if "undo_budget_mb" in body:
+                        body["undo_budget_mb"] = max(0, int(body["undo_budget_mb"]))
+                        STATE.history.trim(body["undo_budget_mb"])
                     for k, v in body.items():
                         if k in DEFAULT_WEB_CONFIG:
                             STATE.config[k] = v
@@ -820,6 +856,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 if not isinstance(new_roles, list):
                     raise ValueError("roles 必须是数组")
                 with STATE.lock:
+                    if STATE.roles != new_roles:
+                        STATE._exported_indices.clear()
                     STATE.roles = new_roles
                     # 同步更新审核台条目里的 role_name
                     rmap = {r["id"]: r["name"] for r in new_roles}
@@ -841,16 +879,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                 erase = bool(body.get("erase", False))
                 solid_color = str(body.get("solid_color", STATE.config.get("solid_color", "#000000")))
 
-                STATE.push_undo(idx)
-                orig = STATE.get_orig(idx)
-                work = STATE.get_work(idx, create_if_missing=True)
-                changed = brush_censor.apply_brush_stroke(
-                    work, orig, points,
-                    radius=radius, effect=effect, strength=strength,
-                    feather=feather, erase=erase, solid_color=solid_color,
-                )
-                v = STATE.bump_version(idx) if changed else STATE._image_versions.get(idx, 0)
-                self._send_json({"ok": changed, "version": v, "can_undo": bool(STATE._undo_stacks.get(idx))})
+                result = STATE.edit(idx, lambda work: brush_censor.apply_brush_stroke(
+                    work, STATE.get_orig(idx), points, radius=radius, effect=effect,
+                    strength=strength, feather=feather, erase=erase, solid_color=solid_color,
+                ), epoch=body.get("epoch"))
+                self._send_json(result)
                 return
 
             if path == "/api/censor/rect":
@@ -858,11 +891,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 box = body["box"]
                 effect = str(body.get("effect", STATE.config.get("effect", "mosaic")))
                 strength = int(body.get("strength", STATE.config.get("strength", 5)))
-                STATE.push_undo(idx)
-                work = STATE.get_work(idx, create_if_missing=True)
-                changed = core.apply_effect(work, box, effect=effect, strength=strength)
-                v = STATE.bump_version(idx) if changed else STATE._image_versions.get(idx, 0)
-                self._send_json({"ok": changed, "version": v, "can_undo": bool(STATE._undo_stacks.get(idx))})
+                self._send_json(STATE.edit(idx, lambda work: core.apply_effect(
+                    work, box, effect=effect, strength=strength), epoch=body.get("epoch")))
                 return
 
             if path == "/api/censor/auto":
@@ -873,24 +903,24 @@ class StudioHandler(BaseHTTPRequestHandler):
                 cls_map = body.get("classes", STATE.config.get("classes", {}))
                 enabled = {int(k) for k, v in cls_map.items() if v}
 
-                STATE.engine.conf = conf
-                STATE.push_undo(idx)
-                work = STATE.get_work(idx, create_if_missing=True)
-                applied, dets = STATE.engine.detect_and_apply(work, enabled, effect=effect, strength=strength)
-                v = STATE.bump_version(idx) if applied > 0 else STATE._image_versions.get(idx, 0)
-                self._send_json({"ok": True, "applied": applied, "detections": dets, "version": v, "can_undo": bool(STATE._undo_stacks.get(idx))})
+                def apply_auto(work):
+                    STATE.engine.conf = conf
+                    applied, dets = STATE.engine.detect_and_apply(work, enabled, effect=effect, strength=strength)
+                    details.update(applied=applied, detections=dets)
+
+                details = {}
+                result = STATE.edit(idx, apply_auto, epoch=body.get("epoch"))
+                self._send_json({**result, **details, "changed": result["ok"], "ok": True})
                 return
 
             if path == "/api/censor/undo":
-                idx = int(body["idx"])
-                ok, v = STATE.undo_censor(idx)
-                self._send_json({"ok": ok, "version": v, "can_undo": bool(STATE._undo_stacks.get(idx))})
+                self._send_json(STATE.undo_censor(int(body["idx"]), epoch=body.get("epoch")))
                 return
 
             if path == "/api/censor/reset":
                 idx = int(body["idx"])
-                v = STATE.reset_censor(idx)
-                self._send_json({"ok": True, "version": v, "can_undo": bool(STATE._undo_stacks.get(idx))})
+                self._send_json(STATE.edit(
+                    idx, lambda work: np.copyto(work, STATE.get_orig(idx)), epoch=body.get("epoch")))
                 return
 
             # -------------------- 独立字框操作 --------------------
@@ -966,7 +996,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 img = STATE.get_orig(idx)
                 placed = smart_layout.auto_place_incremental(img, cur_boxes, to_place, rmap, default_font=dfont)
                 with STATE.lock:
-                    STATE.text_boxes[idx] = placed
+                    STATE._check_epoch(body.get("epoch"))
+                    STATE.set_boxes(idx, placed)
                 self._send_json({
                     "ok": True,
                     "added": len(to_place),
@@ -980,10 +1011,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                 sid = str(body.get("script_item_id", "")).strip()
                 affected: list[int] = []
                 with STATE.lock:
+                    STATE._check_epoch(body.get("epoch"))
                     for img_idx, blist in list(STATE.text_boxes.items()):
                         new_list = [b for b in blist if b.get("script_item_id") != sid]
                         if len(new_list) != len(blist):
-                            STATE.text_boxes[img_idx] = new_list
+                            STATE.set_boxes(img_idx, new_list)
                             affected.append(img_idx)
                 self._send_json({
                     "ok": True,
@@ -1004,7 +1036,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 img = STATE.get_orig(idx)
                 placed = smart_layout.auto_place_boxes(img, cur_boxes, rmap, default_font=dfont)
                 with STATE.lock:
-                    STATE.text_boxes[idx] = placed
+                    STATE._check_epoch(body.get("epoch"))
+                    STATE.set_boxes(idx, placed)
                 self._send_json({"ok": True, "boxes": placed})
                 return
 
@@ -1012,7 +1045,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 idx = int(path.split("/")[-1])
                 boxes = body.get("boxes", [])
                 with STATE.lock:
-                    STATE.text_boxes[idx] = boxes
+                    STATE._check_epoch(body.get("epoch"))
+                    STATE.set_boxes(idx, boxes)
                 self._send_json({"ok": True, "count": len(boxes), "placed_map": STATE.placed_map()})
                 return
 
@@ -1190,7 +1224,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                                 placed = existing + new_boxes
 
                             with STATE.lock:
-                                STATE.text_boxes[img_idx] = placed
+                                STATE.set_boxes(img_idx, placed)
                             placed_imgs += 1
                             placed_boxes += len(new_boxes)
 
@@ -1218,11 +1252,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                     raise ValueError("请先设置输出文件夹")
                 out_dir = Path(out_dir_str)
                 out_dir.mkdir(parents=True, exist_ok=True)
-                counter = int(STATE.config.get("name_counter", 1))
-                saved_path = STATE.export_one(idx, out_dir, counter)
-                with STATE.lock:
-                    STATE.config["name_counter"] = counter + 1
-                    STATE.save_config()
+                with STATE.export_lock:
+                    counter = int(STATE.config.get("name_counter", 1))
+                    saved_path = STATE.export_one(idx, out_dir, counter, epoch=body.get("epoch"))
+                    with STATE.lock:
+                        STATE.config["name_counter"] = counter + 1
+                        STATE.save_config()
                 self._send_json({"ok": True, "saved_path": str(saved_path), "next_counter": counter + 1})
                 return
 
@@ -1241,7 +1276,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 with STATE.lock:
                     if not STATE.files:
                         raise ValueError("当前没有加载图片")
-                    n_files = len(STATE.files)
+                    epoch = body.get("epoch", STATE.file_epoch)
+                    filenames = [f.name for f in STATE.files]
+                    n_files = len(filenames)
                     if isinstance(req_indices, list):
                         indices = [int(i) for i in req_indices if 0 <= int(i) < n_files]
                     elif only_modified:
@@ -1267,16 +1304,20 @@ class StudioHandler(BaseHTTPRequestHandler):
                 tid = STATE.create_task("批量导出成图")
 
                 def _export_worker() -> None:
+                    with STATE.export_lock:
+                        _export_batch()
+
+                def _export_batch() -> None:
                     try:
                         total = len(indices)
-                        cur_counter = start_counter
+                        cur_counter = start_counter if auto_renumber else int(STATE.config.get("name_counter", 1))
                         for step, img_idx in enumerate(indices, 1):
                             up_tag = " [2×高清放大]" if do_upscale else ""
                             STATE.update_task(
                                 tid,
                                 done=step - 1,
                                 total=total,
-                                message=f"正在导出第 {step}/{total} 张{up_tag} ({STATE.files[img_idx].name})...",
+                                message=f"正在导出第 {step}/{total} 张{up_tag} ({filenames[img_idx]})...",
                             )
                             STATE.export_one(
                                 img_idx,
@@ -1285,6 +1326,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                                 template_override=tpl_for_batch,
                                 upscale=do_upscale,
                                 upscale_model=up_model,
+                                epoch=epoch,
                             )
                             cur_counter += 1
                         with STATE.lock:
@@ -1296,7 +1338,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                             status="done",
                             done=total,
                             total=total,
-                            message=f"批量导出完成！已按剧情顺序从 1 重命名导出 {total} 张到 {out_dir}",
+                            message=f"批量导出完成！已按当前顺序导出 {total} 张到 {out_dir}",
                             result={"count": total, "output_dir": str(out_dir), "next_counter": cur_counter},
                         )
                     except Exception as exc:
@@ -1313,18 +1355,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 if not target:
                     self._send_json({"ok": False, "cancelled": True})
                     return
-                with STATE.lock:
-                    proj = {
-                        "version": 1,
-                        "folder": STATE.folder,
-                        "sort_mode": STATE.config.get("sort_mode", "name"),
-                        "roles": STATE.roles,
-                        "text_boxes": {str(k): v for k, v in STATE.text_boxes.items()},
-                        "script_filename": STATE.script_filename,
-                        "script_items": STATE.script_items,
-                        "script_offset": STATE.script_offset,
-                    }
-                Path(target).write_text(json.dumps(proj, ensure_ascii=False, indent=2), encoding="utf-8")
+                project_files.save(STATE, Path(target))
                 self._send_json({"ok": True, "path": target})
                 return
 
@@ -1335,19 +1366,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 if not src:
                     self._send_json({"ok": False, "cancelled": True})
                     return
-                proj = json.loads(Path(src).read_text(encoding="utf-8"))
-                folder = proj.get("folder", "")
-                if folder and Path(folder).is_dir():
-                    STATE.open_folder(folder, sort_mode=proj.get("sort_mode", "name"))
-                with STATE.lock:
-                    if isinstance(proj.get("roles"), list):
-                        STATE.roles = proj["roles"]
-                    raw_tb = proj.get("text_boxes", {})
-                    STATE.text_boxes = {int(k): v for k, v in raw_tb.items()}
-                    STATE.script_filename = proj.get("script_filename", "")
-                    STATE.script_items = proj.get("script_items", [])
-                    STATE.script_offset = int(proj.get("script_offset", 0))
-                self._send_json({"ok": True, "state": STATE.get_summary()})
+                legacy = project_files.load(STATE, Path(src))
+                self._send_json({"ok": True, "legacy": legacy, "state": STATE.get_summary()})
                 return
 
             self.send_error(404)
