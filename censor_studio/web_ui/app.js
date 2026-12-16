@@ -12,7 +12,9 @@
     imgW: 0,
     imgH: 0,
     curImgEl: null,
+    curMaskEl: null,
     realPreviewMode: false,
+    datasetInfo: { enabled: false, dir: "", contributor_mode: "auto", contributor_id: "", stats: null },
 
     roles: [],
     fonts: [],
@@ -83,7 +85,9 @@
   let editTail = Promise.resolve();
   let selectionId = 0;
   let bitmapId = 0;
+  let maskBitmapId = 0;
   let savingSingle = false;
+  let capturingDataset = false;
 
   function apiPost(url, body = {}) {
     const payload = JSON.stringify({ ...body, epoch: body.epoch ?? app.epoch });
@@ -250,6 +254,7 @@
     app.defaultFont = state.default_font || "";
     app.classLabels = state.class_labels || {};
     app.upscalerInfo = state.upscaler || { models: [], device: { label: "" } };
+    app.datasetInfo = state.dataset || { enabled: false, dir: "", contributor_mode: "auto", contributor_id: "", stats: null };
     if (state.script && Array.isArray(state.script.items)) {
       app.scriptFilename = state.script.filename || "";
       app.scriptItems = state.script.items;
@@ -363,6 +368,60 @@
     $("apiKeyInput").value = c.llm_api_key || "";
     $("apiModelInput").value = c.llm_model || "deepseek-chat";
     $("polishStrengthSelect").value = c.llm_polish_strength || "light";
+
+    // 训练数据集手动留存控件
+    syncDatasetControls();
+  }
+
+  function isMaskOverlayActive() {
+    return Boolean(app.config.dataset_enabled && app.config.dataset_show_mask_overlay);
+  }
+
+  function syncDatasetControls() {
+    const c = app.config || {};
+    const enabled = Boolean(c.dataset_enabled);
+    const mode = c.contributor_mode || "auto";
+    const overlay = Boolean(c.dataset_show_mask_overlay);
+
+    if ($("datasetEnabledCheck")) $("datasetEnabledCheck").checked = enabled;
+    const badge = $("datasetStateBadge");
+    if (badge) {
+      badge.textContent = enabled ? "已开启" : "已关闭";
+      badge.className = "badge " + (enabled ? "badge-ds-on" : "badge-ds-off");
+    }
+    $("datasetBody")?.classList.toggle("hidden", !enabled);
+    $("datasetActionBar")?.classList.toggle("hidden", !enabled);
+    $("datasetSingleBtns")?.classList.toggle("hidden", !enabled);
+    $("datasetBatchWrap")?.classList.toggle("hidden", !enabled);
+
+    if ($("datasetDirInput")) $("datasetDirInput").value = c.dataset_dir || "";
+    if ($("contributorModeSelect")) $("contributorModeSelect").value = mode;
+    $("contributorIdRow")?.classList.toggle("hidden", mode !== "custom");
+    if ($("contributorIdInput") && mode === "custom") {
+      $("contributorIdInput").value = c.contributor_id || "";
+    }
+    if ($("datasetMaskOverlayCheck")) $("datasetMaskOverlayCheck").checked = overlay;
+    if ($("chkBarMaskOverlay")) $("chkBarMaskOverlay").checked = overlay;
+
+    updateDatasetMetaDisplay();
+  }
+
+  function updateDatasetMetaDisplay() {
+    const enabled = Boolean(app.config?.dataset_enabled);
+    const ds = app.datasetInfo || {};
+    const cid = ds.contributor_id || "";
+    const prefixEl = $("datasetPrefixPreview");
+    if (prefixEl) {
+      prefixEl.textContent = cid ? `${cid}_<16位哈希>` : "（无前缀：<16位哈希>）";
+    }
+    const st = ds.stats;
+    const statStr = st
+      ? `${st.samples || 0} 张（正 ${st.positives || 0} / 负 ${st.negatives || 0}）`
+      : "0 张（正 0 / 负 0）";
+    if ($("datasetStatsText")) $("datasetStatsText").textContent = statStr;
+    if ($("datasetBarStat")) {
+      $("datasetBarStat").textContent = enabled && st ? `已留存 ${st.samples || 0} 张` : "";
+    }
   }
 
   function saveConfigPatch(patch) {
@@ -399,6 +458,9 @@
     chkAll.indeterminate = sel > 0 && sel < total;
     $("btnBatchExportTop").textContent = total ? `🚀 批量导出 (${sel})` : "🚀 批量导出";
     $("btnBatchExportPanel").textContent = `🚀 批量导出已勾选 (${sel} 张)`;
+    if ($("btnBatchCapturePanel")) {
+      $("btnBatchCapturePanel").textContent = `📦 按套批量留存已勾选 (${sel} 张)`;
+    }
   }
 
   async function applyReorder(newOrder) {
@@ -502,16 +564,7 @@
 
       const badges = document.createElement("div");
       badges.className = "img-badges";
-      badges.innerHTML = `<span class="badge badge-idx">#${String(im.idx + 1).padStart(3, "0")}</span>`;
-      if (im.box_count > 0) {
-        badges.innerHTML += `<span class="badge badge-box">${im.box_count}字</span>`;
-      }
-      if (im.censored) {
-        badges.innerHTML += `<span class="badge badge-censor">已码</span>`;
-      }
-      if (im.exported) {
-        badges.innerHTML += `<span class="badge badge-saved">已存</span>`;
-      }
+      badges.innerHTML = buildImageBadgesHtml(im);
       info.append(nm, badges);
 
       const moveBox = document.createElement("div");
@@ -573,6 +626,25 @@
     el.appendChild(frag);
   }
 
+  function buildImageBadgesHtml(im) {
+    let html = `<span class="badge badge-idx">#${String(im.idx + 1).padStart(3, "0")}</span>`;
+    if (im.box_count > 0) html += `<span class="badge badge-box">${im.box_count}字</span>`;
+    if (im.censored) html += `<span class="badge badge-censor">已码</span>`;
+    if (im.exported) html += `<span class="badge badge-saved">已存</span>`;
+    if (app.config && app.config.dataset_enabled) {
+      if (im.mask_invalid) {
+        html += `<span class="badge badge-ds-invalid" title="开启留存前已修改或来自旧工程，重置打码后即可恢复留存">选区不可用</span>`;
+      } else if (im.dataset_status === "captured") {
+        html += `<span class="badge badge-ds-captured" title="当前选区已手动留存">已留存</span>`;
+      } else if (im.dataset_status === "dirty") {
+        html += `<span class="badge badge-ds-dirty" title="留存后选区有改动，可再次点击留存">选区已改</span>`;
+      } else if (im.dataset_status === "failed") {
+        html += `<span class="badge badge-ds-failed" title="${escapeHtml(im.dataset_error || "留存失败")}">留存失败</span>`;
+      }
+    }
+    return html;
+  }
+
   function updateImageListItemMeta(idx) {
     const im = app.images[idx];
     if (!im) return;
@@ -582,11 +654,7 @@
     if (thumb) thumb.src = `/api/thumb/${idx}?v=${im.version || 0}&e=${app.listEpoch}&n=${encodeURIComponent(im.name)}`;
     const badges = row.querySelector(".img-badges");
     if (badges) {
-      let html = `<span class="badge badge-idx">#${String(idx + 1).padStart(3, "0")}</span>`;
-      if (im.box_count > 0) html += `<span class="badge badge-box">${im.box_count}字</span>`;
-      if (im.censored) html += `<span class="badge badge-censor">已码</span>`;
-      if (im.exported) html += `<span class="badge badge-saved">已存</span>`;
-      badges.innerHTML = html;
+      badges.innerHTML = buildImageBadgesHtml(im);
     }
   }
 
@@ -597,6 +665,7 @@
 
     app.curIdx = idx;
     app.curImgEl = null;
+    app.curMaskEl = null;
     app.selectedBoxIdx = -1;
     app.realPreviewMode = false;
     $("realPreviewBanner").classList.add("hidden");
@@ -619,10 +688,18 @@
       app.boxes = meta.boxes || [];
       app.images[idx].version = meta.version;
       app.images[idx].box_count = app.boxes.length;
+      if (meta.mask_invalid !== undefined) app.images[idx].mask_invalid = Boolean(meta.mask_invalid);
+      if (meta.dataset_status !== undefined) app.images[idx].dataset_status = meta.dataset_status || "";
+      if (meta.dataset_error !== undefined) app.images[idx].dataset_error = meta.dataset_error || "";
 
       await loadCurrentImageBitmap(meta.version, "work");
       if (request !== selectionId) return;
+      if (isMaskOverlayActive()) {
+        await loadCurrentMaskBitmap(meta.version);
+        if (request !== selectionId) return;
+      }
       if (!keepZoom) fitImageToViewport();
+      updateImageListItemMeta(idx);
       renderCanvas();
       renderSelectedBoxPanel();
       renderCurBoxesList();
@@ -646,6 +723,27 @@
       };
       img.onerror = () => reject(new Error("图像解码失败"));
       img.src = `/api/image/${app.curIdx}?layer=${layer}&v=${version}&t=${Date.now()}`;
+    });
+  }
+
+  function loadCurrentMaskBitmap(version) {
+    if (!isMaskOverlayActive() || app.curIdx < 0) {
+      app.curMaskEl = null;
+      return Promise.resolve(null);
+    }
+    const request = ++maskBitmapId;
+    const selected = selectionId;
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        if (request === maskBitmapId && selected === selectionId) app.curMaskEl = img;
+        resolve(img);
+      };
+      img.onerror = () => {
+        if (request === maskBitmapId && selected === selectionId) app.curMaskEl = null;
+        resolve(null);
+      };
+      img.src = `/api/image/${app.curIdx}?layer=mask&v=${version}&t=${Date.now()}`;
     });
   }
 
@@ -702,6 +800,11 @@
     if (app.realPreviewMode) {
       ctx.restore();
       return;
+    }
+
+    // 选区叠加预览（仅在开启数据集手动留存且勾选选区预览时显示）
+    if (isMaskOverlayActive() && app.curMaskEl) {
+      ctx.drawImage(app.curMaskEl, dx, dy, dw, dh);
     }
 
     // 绘制正在涂抹的临时笔触预览
@@ -1170,6 +1273,7 @@
               pushCensorUndo(app.tool === "eraser" ? "橡皮擦" : "涂抹打码");
               applyEditStatus(app.curIdx, res);
               await loadCurrentImageBitmap(res.version, "work");
+              if (isMaskOverlayActive()) await loadCurrentMaskBitmap(res.version);
               updateImageListItemMeta(app.curIdx);
             }
           } catch (e) {
@@ -1207,6 +1311,7 @@
               pushCensorUndo("框选打码");
               applyEditStatus(app.curIdx, res);
               await loadCurrentImageBitmap(res.version, "work");
+              if (isMaskOverlayActive()) await loadCurrentMaskBitmap(res.version);
               updateImageListItemMeta(app.curIdx);
             }
           } catch (e) {
@@ -1313,7 +1418,10 @@
   }
 
   function applyEditStatus(idx, res) {
-    Object.assign(app.images[idx], { version: res.version, censored: res.censored, exported: false });
+    const patch = { version: res.version, censored: res.censored, exported: false };
+    if (res.mask_invalid !== undefined) patch.mask_invalid = Boolean(res.mask_invalid);
+    if (res.dataset_status !== undefined) patch.dataset_status = res.dataset_status || "";
+    Object.assign(app.images[idx], patch);
   }
 
   function pushCensorUndo(label = "打码") {
@@ -2296,6 +2404,216 @@
     }
   }
 
+  // -------------------- 训练数据集手动留存（默认关闭 · 显式触发） --------------------
+  async function updateDatasetConfig(patch, silent = false) {
+    if (!await flushEdits()) return;
+    try {
+      const res = await apiPost("/api/dataset/config", patch);
+      if (res.config) app.config = res.config;
+      if (res.dataset) app.datasetInfo = res.dataset;
+      if (res.state && Array.isArray(res.state.images)) {
+        res.state.images.forEach((im, i) => {
+          if (app.images[i]) {
+            app.images[i].mask_invalid = Boolean(im.mask_invalid);
+            app.images[i].dataset_status = im.dataset_status || "";
+            app.images[i].dataset_error = im.dataset_error || "";
+          }
+        });
+      }
+      syncDatasetControls();
+      renderImageList();
+      if (isMaskOverlayActive() && app.curIdx >= 0 && !app.realPreviewMode) {
+        await loadCurrentMaskBitmap(app.images[app.curIdx]?.version || 0);
+      } else {
+        app.curMaskEl = null;
+      }
+      renderCanvas();
+      if (!silent && patch.dataset_enabled !== undefined) {
+        toast(
+          patch.dataset_enabled
+            ? "已开启训练数据集手动留存（仅点击留存按钮时写入，不影响普通保存）"
+            : "已关闭训练数据集留存",
+          "info",
+          2800
+        );
+      }
+    } catch (e) {
+      syncDatasetControls();
+      toast(`数据集设置失败: ${e.message}`, "error", 3800);
+    }
+  }
+
+  async function captureSingleDataset({ saveOutput = false, goNext = false, overwriteMask = false } = {}) {
+    if (app.curIdx < 0 || savingSingle || capturingDataset) return;
+    if (!app.config.dataset_enabled) {
+      toast("训练数据集留存未开启，请在「导出」页打开开关", "warn");
+      return;
+    }
+    if (app.isDrawing || app.boxDragMode) {
+      toast("请先完成当前笔画或拖动，再执行留存", "warn");
+      return;
+    }
+    const idx = app.curIdx;
+    const epoch = app.epoch;
+    if (saveOutput) savingSingle = true;
+    capturingDataset = true;
+    try {
+      if (!await flushEdits() || epoch !== app.epoch) return;
+      if (saveOutput && !app.config.output_dir) {
+        toast("请先在右侧「导出」设置输出文件夹", "warn");
+        switchRightTab("export");
+        return;
+      }
+      const image = app.images[idx];
+      const version = image.version;
+      const boxes = JSON.stringify(app.boxes);
+      const res = await apiPost("/api/dataset/capture_one", {
+        idx,
+        epoch,
+        save_output: saveOutput,
+        overwrite_mask: overwriteMask,
+      });
+      if (image !== app.images[idx]) return;
+
+      if (res.stats) {
+        app.datasetInfo = { ...(app.datasetInfo || {}), stats: res.stats };
+        updateDatasetMetaDisplay();
+      }
+      if (res.dataset_status !== undefined) image.dataset_status = res.dataset_status || "";
+      if (res.mask_invalid !== undefined) image.mask_invalid = Boolean(res.mask_invalid);
+
+      const cap = res.capture || {};
+      if (!cap.ok && cap.message) image.dataset_error = cap.message;
+      else image.dataset_error = "";
+
+      const current = image.version === version && !pendingEdits.size &&
+        (idx !== app.curIdx || boxes === JSON.stringify(app.boxes));
+
+      if (saveOutput && res.saved_path) {
+        app.config.name_counter = res.next_counter;
+        $("nameCounterInput").value = res.next_counter;
+        image.exported = current;
+        updateNamePreview();
+      }
+      updateImageListItemMeta(idx);
+
+      const fname = res.saved_path ? res.saved_path.split(/[\\/]/).pop() : "";
+
+      if (cap.ok) {
+        const msg = saveOutput
+          ? `已保存 ${fname} · ${cap.message || "已留存样本"}`
+          : `🧪 ${cap.message || "样本已留存"}`;
+        toast(msg, "success", 2400);
+        if (goNext && current && idx === app.curIdx && idx < app.images.length - 1) {
+          selectImage(app.curIdx + 1);
+        }
+        return;
+      }
+
+      if (cap.needs_overwrite_confirm) {
+        const prefix = saveOutput ? `成品已保存（${fname}）。\n\n` : "";
+        const ok = window.confirm(
+          `${prefix}${cap.message || "当前选区与已留存选区相比有删减。"}\n\n确定用当前选区覆盖该样本的已留存选区吗？\n（仅重新写入样本选区，不会重复保存成品）`
+        );
+        if (ok) {
+          capturingDataset = false;
+          savingSingle = false;
+          await captureSingleDataset({ saveOutput: false, goNext, overwriteMask: true });
+        }
+        return;
+      }
+
+      if (saveOutput && res.saved_path) {
+        toast(
+          `成品已保存（${fname}），但样本留存失败：${cap.message || "未知原因"}（可修正后点「仅留存」重试）`,
+          "warn",
+          5200
+        );
+      } else {
+        toast(`留存失败：${cap.message || "未知原因"}`, "error", 4500);
+      }
+    } catch (e) {
+      toast(`${saveOutput ? "保存并留存" : "留存"}失败: ${e.message}`, "error", 4200);
+    } finally {
+      savingSingle = false;
+      capturingDataset = false;
+    }
+  }
+
+  async function runBatchDatasetCapture() {
+    if (!app.images.length) {
+      toast("还没有打开图包", "warn");
+      return;
+    }
+    if (!app.config.dataset_enabled) {
+      toast("请先在「导出」页开启训练数据集手动留存", "warn");
+      return;
+    }
+    const selectedIndices = app.images.map((im) => im.idx).filter((idx) => app.exportSelected.has(idx));
+    if (!selectedIndices.length) {
+      toast("请先在左侧列表勾选至少一张要留存的图片！", "warn", 3000);
+      return;
+    }
+    if (!await flushEdits()) return;
+    if (!window.confirm(`确认对左侧已勾选的 ${selectedIndices.length} 张图片执行「按套批量留存」？\n\n说明：\n• 仅将原图与当前选区写入本地数据集目录，不会触发成品导出；\n• 未打码的图片将作为全黑负样本留存；\n• 标记为「选区不可用」或有删减冲突的图片会自动跳过并汇总提示。`)) {
+      return;
+    }
+    try {
+      const start = await apiPost("/api/dataset/capture_batch", {
+        indices: selectedIndices,
+        epoch: app.epoch,
+      });
+      const task = await pollTask(start.task_id, `📦 正在按套批量留存 ${selectedIndices.length} 张样本...`);
+      const st = await apiGet("/api/state");
+      applyGlobalState(st, true);
+      if (app.curIdx >= 0 && app.curIdx < app.images.length) {
+        document.querySelectorAll(".img-item").forEach((el) => {
+          el.classList.toggle("active", Number(el.dataset.idx) === app.curIdx);
+        });
+      }
+      const errs = task.result?.errors || [];
+      toast(task.message || "批量留存完成！", errs.length ? "warn" : "success", 5200);
+      if (errs.length) {
+        setStatus(`批量留存完成（${errs.length} 项提示）：${errs[0]}`);
+      }
+    } catch (e) {
+      toast(`批量留存失败: ${e.message}`, "error", 4500);
+    }
+  }
+
+  async function runDatasetPackage() {
+    if (!app.config.dataset_enabled) {
+      toast("请先开启训练数据集留存", "warn");
+      return;
+    }
+    if (!await flushEdits()) return;
+    setStatus("正在校验数据集并合并追加选区打包...");
+    try {
+      const res = await apiPost("/api/dataset/package", {});
+      if (!res.ok) {
+        const msg = (res.errors && res.errors.length) ? res.errors.slice(0, 5).join("\n") : (res.message || "校验未通过");
+        toast(`打包校验失败：${res.message || ""}`, "error", 5000);
+        window.alert(`数据集打包校验未通过：\n\n${msg}`);
+        setStatus("数据集打包校验未通过");
+        return;
+      }
+      const msg = [
+        `✅ 交付包校验通过并已生成！`,
+        `输出路径：${res.zip_path}`,
+        `样本总数：${res.samples || 0}（正样本 ${res.positives || 0} / 负样本 ${res.negatives || 0}）`,
+        res.merged_extras ? `已自动合并追加选区：${res.merged_extras} 处` : "",
+        "",
+        `⚠️ 隐私提醒：${res.exif_notice || "原图可能仍包含 EXIF 或 AI 生成参数，外发前请自行确认。"}`,
+      ].filter(Boolean).join("\n");
+      toast(`📦 打包成功：${res.zip_path.split(/[\\/]/).pop()}`, "success", 5000);
+      window.alert(msg);
+      setStatus(`已生成交付包：${res.zip_path}`);
+    } catch (e) {
+      toast(`打包失败: ${e.message}`, "error", 4500);
+      setStatus("就绪");
+    }
+  }
+
   // -------------------- 撤销（支持隔图全局撤销）/ 重置 / YOLO / 真机预览 --------------------
   async function performUndo() {
     if (!await flushEdits()) return;
@@ -2340,6 +2658,7 @@
             }
             if (op.imgIdx === app.curIdx) {
               await loadCurrentImageBitmap(res.version, "work");
+              if (isMaskOverlayActive()) await loadCurrentMaskBitmap(res.version);
               renderCanvas();
               toast(`↩️ 已撤销：${op.label}`, "info", 1800);
             } else {
@@ -2361,6 +2680,7 @@
         if (res.ok) {
           applyEditStatus(app.curIdx, res);
           await loadCurrentImageBitmap(res.version, "work");
+          if (isMaskOverlayActive()) await loadCurrentMaskBitmap(res.version);
           updateImageListItemMeta(app.curIdx);
           renderCanvas();
           toast("↩️ 已撤销上一步打码", "info", 1500);
@@ -2386,6 +2706,7 @@
         pushCensorUndo("自动打码");
         applyEditStatus(app.curIdx, res);
         await loadCurrentImageBitmap(res.version, "work");
+        if (isMaskOverlayActive()) await loadCurrentMaskBitmap(res.version);
         updateImageListItemMeta(app.curIdx);
         renderCanvas();
         toast(`YOLO 自动打码完成：命中 ${res.applied} 处`, "success");
@@ -2514,6 +2835,7 @@
         pushCensorUndo("重置原图");
         applyEditStatus(app.curIdx, res);
         await loadCurrentImageBitmap(res.version, "work");
+        if (isMaskOverlayActive()) await loadCurrentMaskBitmap(res.version);
         updateImageListItemMeta(app.curIdx);
         renderCanvas();
         toast("已重置当前图打码回原图（嵌字保留）", "info");
@@ -2751,6 +3073,53 @@
     $("btnSaveAndNext").addEventListener("click", () => saveSingleImage(true));
     $("btnBatchExportTop").addEventListener("click", runBatchExport);
     $("btnBatchExportPanel").addEventListener("click", runBatchExport);
+
+    // 数据集手动留存控件绑定
+    $("btnSaveAndCapture")?.addEventListener("click", () => captureSingleDataset({ saveOutput: true, goNext: false }));
+    $("btnSaveCaptureNext")?.addEventListener("click", () => captureSingleDataset({ saveOutput: true, goNext: true }));
+    $("btnCaptureOnlyNext")?.addEventListener("click", () => captureSingleDataset({ saveOutput: false, goNext: true }));
+    $("btnBarSaveCapture")?.addEventListener("click", () => captureSingleDataset({ saveOutput: true, goNext: false }));
+    $("btnBarSaveCaptureNext")?.addEventListener("click", () => captureSingleDataset({ saveOutput: true, goNext: true }));
+    $("btnBarCaptureOnlyNext")?.addEventListener("click", () => captureSingleDataset({ saveOutput: false, goNext: true }));
+    $("btnBatchCapturePanel")?.addEventListener("click", runBatchDatasetCapture);
+    $("btnPackageDataset")?.addEventListener("click", runDatasetPackage);
+
+    $("datasetEnabledCheck")?.addEventListener("change", (e) => {
+      updateDatasetConfig({ dataset_enabled: e.target.checked });
+    });
+    $("btnPickDatasetDir")?.addEventListener("click", async () => {
+      const pick = await apiPost("/api/pick_folder", { title: "选择训练数据集留存目录" });
+      if (!pick.path) return;
+      $("datasetDirInput").value = pick.path;
+      updateDatasetConfig({ dataset_dir: pick.path }, true);
+    });
+    $("datasetDirInput")?.addEventListener("change", (e) => {
+      updateDatasetConfig({ dataset_dir: e.target.value.trim() }, true);
+    });
+    $("contributorModeSelect")?.addEventListener("change", (e) => {
+      const mode = e.target.value;
+      const patch = { contributor_mode: mode };
+      if (mode === "custom" && $("contributorIdInput")) {
+        patch.contributor_id = $("contributorIdInput").value.trim();
+      }
+      updateDatasetConfig(patch, true);
+    });
+    const applyCustomCid = () => {
+      const val = ($("contributorIdInput")?.value || "").trim();
+      updateDatasetConfig({ contributor_mode: "custom", contributor_id: val }, true);
+    };
+    $("btnApplyContributorId")?.addEventListener("click", applyCustomCid);
+    $("contributorIdInput")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        applyCustomCid();
+      }
+    });
+    const onOverlayToggle = (checked) => {
+      updateDatasetConfig({ dataset_show_mask_overlay: checked }, true);
+    };
+    $("datasetMaskOverlayCheck")?.addEventListener("change", (e) => onOverlayToggle(e.target.checked));
+    $("chkBarMaskOverlay")?.addEventListener("change", (e) => onOverlayToggle(e.target.checked));
 
     $("wmEnabledCheck").addEventListener("change", (e) => saveConfigPatch({ wm_enabled: e.target.checked }));
     $("btnPickWm").addEventListener("click", async () => {

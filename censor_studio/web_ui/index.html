@@ -129,6 +129,18 @@
         </div>
       </div>
 
+      <div class="dataset-bar hidden" id="datasetActionBar">
+        <span class="dataset-bar-label">🧪 数据集留存</span>
+        <button class="btn btn-xs btn-dataset" id="btnBarSaveCapture" title="保存当前成品，并将原图与选区留存到数据集">💾 保存并留存</button>
+        <button class="btn btn-xs btn-dataset-primary" id="btnBarSaveCaptureNext" title="保存当前成品、留存样本并跳下一张">💾 保存并留存，下一张</button>
+        <button class="btn btn-xs" id="btnBarCaptureOnlyNext" title="不导出成品、不占编号，仅留存当前原图与选区并跳下一张">🧪 仅留存并下一张</button>
+        <label class="check-inline dataset-bar-overlay" title="在画布上叠加显示当前记录的半透明选区层">
+          <input type="checkbox" id="chkBarMaskOverlay" />
+          <span>选区预览</span>
+        </label>
+        <span class="dataset-bar-stat muted" id="datasetBarStat"></span>
+      </div>
+
       <div class="statusbar">
         <span id="statusText">就绪。打开图包或导入文档开始工作。</span>
         <span class="status-right" id="statusMeta"></span>
@@ -354,11 +366,69 @@
           <div class="export-btns">
             <button class="btn btn-primary btn-block" id="btnSaveSingle">💾 保存当前图 (Ctrl+S)</button>
             <button class="btn btn-block" id="btnSaveAndNext">💾 保存并跳下一张 (Ctrl+Enter)</button>
+            <div class="dataset-export-group hidden" id="datasetSingleBtns">
+              <button class="btn btn-dataset btn-block" id="btnSaveAndCapture">💾 保存并留存</button>
+              <button class="btn btn-dataset-primary btn-block" id="btnSaveCaptureNext">💾 保存并留存，下一张</button>
+              <button class="btn btn-block" id="btnCaptureOnlyNext" title="不导出成品、不占编号，仅留存当前原图与选区并跳下一张">🧪 仅留存并下一张</button>
+            </div>
             <hr class="sep" />
             <div class="muted" style="font-size:11.5px;line-height:1.45;">
               💡 批量导出将严格按<b>左侧勾选列表的当前顺序</b>导出（默认已全选，可在左侧单独取消勾选）。
             </div>
             <button class="btn btn-accent btn-block" id="btnBatchExportPanel">🚀 批量导出已勾选 (0 张)</button>
+            <div class="dataset-export-group hidden" id="datasetBatchWrap">
+              <button class="btn btn-dataset btn-block" id="btnBatchCapturePanel" title="独立于批量导出，仅对左侧已勾选图片批量执行原图与选区留存">📦 按套批量留存已勾选 (0 张)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="datasetConfigCard">
+          <div class="card-title-row">
+            <span class="card-title">🧪 训练数据集手动留存</span>
+            <span class="badge badge-ds-off" id="datasetStateBadge">已关闭</span>
+          </div>
+          <label class="check-inline" style="color:#6ee7b7;font-weight:600;">
+            <input type="checkbox" id="datasetEnabledCheck" />
+            <span>开启手动样本留存（默认关闭 · 绝不自动采集）</span>
+          </label>
+          <div class="dataset-body hidden" id="datasetBody">
+            <div class="hint-box" style="font-size:11.5px;">
+              仅点击「留存」按钮时写入原图与 8 位选区图；普通保存、翻页与批量导出均不会触发采集。
+            </div>
+            <div class="form-col">
+              <label>数据集目录</label>
+              <div class="input-with-btn">
+                <input type="text" id="datasetDirInput" placeholder="默认：censor_studio/dataset" />
+                <button class="btn btn-sm" id="btnPickDatasetDir">浏览</button>
+              </div>
+            </div>
+            <div class="form-row">
+              <label>贡献者标识</label>
+              <select id="contributorModeSelect" class="select-full">
+                <option value="owner">发起人（无前缀）</option>
+                <option value="custom">自定义昵称前缀</option>
+                <option value="auto">自动匿名硬件哈希 ID</option>
+              </select>
+            </div>
+            <div class="form-col hidden" id="contributorIdRow">
+              <label>自定义昵称 <small class="muted">(仅小写字母/数字/_/-，2~24位)</small></label>
+              <div class="input-with-btn">
+                <input type="text" id="contributorIdInput" placeholder="例如：momo" maxlength="24" />
+                <button class="btn btn-sm" id="btnApplyContributorId">应用</button>
+              </div>
+            </div>
+            <div class="dataset-meta-box">
+              <div>样本前缀：<code id="datasetPrefixPreview">（无前缀）</code></div>
+              <div>已留存：<b id="datasetStatsText">0 张（正 0 / 负 0）</b></div>
+            </div>
+            <label class="check-inline">
+              <input type="checkbox" id="datasetMaskOverlayCheck" />
+              <span>画布叠加选区预览（半透明洋红）</span>
+            </label>
+            <button class="btn btn-dataset-primary btn-block" id="btnPackageDataset">📦 一键校验并打包交付 ZIP</button>
+            <div class="muted" style="font-size:11px;line-height:1.45;">
+              打包会合并追加选区、校验原图/选区匹配并输出独立 ZIP（不改动原始数据集目录）。发包前请注意原图可能含 EXIF / 生成参数。
+            </div>
           </div>
         </div>
 

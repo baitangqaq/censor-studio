@@ -38,6 +38,7 @@ import editor_history
 import project_files
 import brush_censor
 import censor_core as core
+import dataset_store
 import script_parser
 import smart_layout
 import upscaler_core
@@ -112,6 +113,12 @@ DEFAULT_WEB_CONFIG: dict[str, Any] = {
     "llm_polish_strength": "light",
     "upscale_enabled": False,
     "upscale_model": "2x-AnimeSharpV4_Fast_RCAN_PU.safetensors",
+    # 训练数据集手动留存（默认彻底关闭）
+    "dataset_enabled": False,
+    "dataset_dir": "",
+    "contributor_mode": "auto",  # owner | custom | auto
+    "contributor_id": "",
+    "dataset_show_mask_overlay": False,
 }
 
 
@@ -182,6 +189,18 @@ class OutputSnapshot:
     watermark: np.ndarray | None
 
 
+@dataclass
+class DatasetSnapshot:
+    epoch: int
+    version: int
+    source: Path
+    expected_shape: tuple[int, int]
+    mask: np.ndarray | None
+    mask_valid: bool
+    dataset_dir: Path
+    contributor_id: str
+
+
 class StudioState:
     """工作台全局会话状态（线程安全）。"""
 
@@ -201,8 +220,15 @@ class StudioState:
         self._orig_cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._work_cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._work_disk: dict[int, Path] = {}
+        # 独立选区蒙版层（单通道 8-bit，与 work 严格成对维护，用于数据集手动留存）
+        self._mask_cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._mask_disk: dict[int, Path] = {}
+        self._mask_invalid: set[int] = set()
+        self._dataset_status: dict[int, str] = {}      # "" | "captured" | "dirty" | "failed"
+        self._dataset_error: dict[int, str] = {}
         self.history = editor_history.History(self._tmp_dir)
         self.export_lock = threading.Lock()
+        self.dataset_lock = threading.Lock()
         self.file_epoch = 0
         self._image_versions: dict[int, int] = {}
         self._thumb_cache: OrderedDict[int, bytes] = OrderedDict()
@@ -324,6 +350,16 @@ class StudioState:
                 except OSError:
                     pass
             self._work_disk.clear()
+            self._mask_cache.clear()
+            for mpath in self._mask_disk.values():
+                try:
+                    mpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._mask_disk.clear()
+            self._mask_invalid.clear()
+            self._dataset_status.clear()
+            self._dataset_error.clear()
             self.history.clear()
             self.file_epoch += 1
             self._image_versions.clear()
@@ -351,11 +387,16 @@ class StudioState:
             self.dims = {mapping[k]: v for k, v in self.dims.items() if k in mapping}
             self.text_boxes = {mapping[k]: v for k, v in self.text_boxes.items() if k in mapping}
             self._work_disk = {mapping[k]: v for k, v in self._work_disk.items() if k in mapping}
+            self._mask_disk = {mapping[k]: v for k, v in self._mask_disk.items() if k in mapping}
+            self._mask_invalid = {mapping[k] for k in self._mask_invalid if k in mapping}
+            self._dataset_status = {mapping[k]: v for k, v in self._dataset_status.items() if k in mapping}
+            self._dataset_error = {mapping[k]: v for k, v in self._dataset_error.items() if k in mapping}
             self.history.stacks = {mapping[k]: v for k, v in self.history.stacks.items() if k in mapping}
             self._image_versions = {mapping[k]: v for k, v in self._image_versions.items() if k in mapping}
             self._exported_indices = {mapping[k] for k in self._exported_indices if k in mapping}
             self._orig_cache = OrderedDict((mapping[k], img) for k, img in self._orig_cache.items())
             self._work_cache = OrderedDict((mapping[k], img) for k, img in self._work_cache.items())
+            self._mask_cache = OrderedDict((mapping[k], m) for k, m in self._mask_cache.items())
             self._thumb_cache.clear()
 
             summary = self.get_summary()
@@ -389,7 +430,12 @@ class StudioState:
                     "box_count": len(boxes),
                     "exported": i in self._exported_indices,
                     "version": self._image_versions.get(i, 0),
+                    "mask_invalid": i in self._mask_invalid,
+                    "dataset_status": self._dataset_status.get(i, ""),
+                    "dataset_error": self._dataset_error.get(i, ""),
                 })
+            ds_enabled = bool(self.config.get("dataset_enabled", False))
+            ds_dir = self.resolved_dataset_dir()
             return {
                 "epoch": self.file_epoch,
                 "folder": self.folder,
@@ -408,6 +454,13 @@ class StudioState:
                 "upscaler": {
                     "models": upscaler_core.list_upscaler_models(),
                     "device": self.upscaler.device_info(),
+                },
+                "dataset": {
+                    "enabled": ds_enabled,
+                    "dir": str(ds_dir),
+                    "contributor_mode": str(self.config.get("contributor_mode", "auto")),
+                    "contributor_id": self.resolved_contributor_id(),
+                    "stats": dataset_store.get_dataset_stats(ds_dir) if ds_enabled else None,
                 },
                 "class_labels": core.CLASS_LABELS,
                 "effect_labels": core.EFFECT_LABELS,
@@ -452,6 +505,63 @@ class StudioState:
         self._work_cache[idx] = img
         self._work_cache.move_to_end(idx)
 
+    def resolved_dataset_dir(self) -> Path:
+        raw = str(self.config.get("dataset_dir", "") or "").strip()
+        return Path(raw) if raw else dataset_store.default_dataset_dir()
+
+    def resolved_contributor_id(self) -> str:
+        mode = str(self.config.get("contributor_mode", "auto") or "auto")
+        if mode == "owner":
+            return ""
+        return dataset_store.validate_contributor_id(self.config.get("contributor_id", ""), allow_empty=True)
+
+    def get_mask(self, idx: int) -> np.ndarray | None:
+        """获取当前图 8-bit 灰度选区（只读；选区不可用时返回 None）。"""
+        with self.lock:
+            if idx in self._mask_invalid:
+                return None
+            if idx in self._mask_cache:
+                self._mask_cache.move_to_end(idx)
+                return self._mask_cache[idx]
+            if idx in self._mask_disk:
+                raw = self._mask_disk[idx].read_bytes()
+                m = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+                if m is not None and m.ndim == 2 and m.dtype == np.uint8:
+                    self._cache_mask(idx, m)
+                    return m
+            orig = self.get_orig(idx)
+            return dataset_store.empty_mask_for_image(orig)
+
+    def _cache_mask(self, idx: int, mask: np.ndarray) -> None:
+        if idx not in self._mask_cache and len(self._mask_cache) >= 10:
+            old = next(iter(self._mask_cache))
+            if old not in self._mask_disk:
+                path = self._tmp_dir / f"mask_{uuid.uuid4().hex}.png"
+                ok, buf = cv2.imencode(".png", self._mask_cache[old], [cv2.IMWRITE_PNG_COMPRESSION, 3])
+                if ok:
+                    path.write_bytes(buf.tobytes())
+                    self._mask_disk[old] = path
+            del self._mask_cache[old]
+        self._mask_cache[idx] = mask
+        self._mask_cache.move_to_end(idx)
+
+    def _publish_mask(self, idx: int, mask: np.ndarray | None, *, valid: bool) -> None:
+        old = self._mask_disk.pop(idx, None)
+        if old:
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not valid or mask is None:
+            self._mask_cache.pop(idx, None)
+            self._mask_invalid.add(idx)
+            return
+        self._mask_invalid.discard(idx)
+        if not np.any(mask > 0):
+            self._mask_cache.pop(idx, None)
+        else:
+            self._cache_mask(idx, mask)
+
     def _publish(self, idx: int, img: np.ndarray) -> None:
         if np.array_equal(img, self.get_orig(idx)):
             self._work_cache.pop(idx, None)
@@ -471,22 +581,63 @@ class StudioState:
         if epoch is not None and self.file_epoch != epoch:
             raise ValueError("图包或顺序已改变，请刷新页面后重试")
 
-    def edit(self, idx: int, operation, epoch: int | None = None) -> dict[str, Any]:
+    def edit(
+        self,
+        idx: int,
+        operation,
+        epoch: int | None = None,
+        *,
+        mask_op=None,
+        reset_mask: bool = False,
+    ) -> dict[str, Any]:
         with self.lock:
             self._check_epoch(epoch)
             before = self.get_work(idx)
             after = before.copy()
             operation(after)
-            patch = editor_history.difference(before, after)
+
+            ds_enabled = bool(self.config.get("dataset_enabled", False))
+            prev_valid = idx not in self._mask_invalid
+            before_mask: np.ndarray | None = None
+            after_mask: np.ndarray | None = None
+            after_valid = prev_valid
+
+            if reset_mask:
+                # 重置原图时，选区同步清零并恢复为干净可用空选区
+                before_mask = self.get_mask(idx) if prev_valid else dataset_store.empty_mask_for_image(before)
+                after_mask = dataset_store.empty_mask_for_image(before)
+                after_valid = True
+            elif ds_enabled and prev_valid and mask_op is not None:
+                before_mask = self.get_mask(idx)
+                after_mask = before_mask.copy()
+                mask_op(after_mask)
+            elif not ds_enabled:
+                # 未启用留存时产生了真实打码变化 -> 标记选区不可用，防止中途开启时误猜为负样本
+                if not np.array_equal(before, after):
+                    after_valid = False
+
+            patch = editor_history.build_pair_patch(
+                before, after, before_mask, after_mask, prev_valid, after_valid
+            )
             if patch is not None:
                 self._publish(idx, after)
+                if reset_mask or (ds_enabled and prev_valid and mask_op is not None) or (prev_valid != after_valid):
+                    self._publish_mask(idx, after_mask, valid=after_valid)
+                if patch.has_mask_diff or (prev_valid != after_valid):
+                    if self._dataset_status.get(idx) == "captured":
+                        self._dataset_status[idx] = "dirty"
                 self.history.push(idx, patch, self.config["undo_budget_mb"])
             return self._edit_status(idx, patch is not None)
 
     def _edit_status(self, idx: int, changed: bool) -> dict[str, Any]:
-        return {"ok": changed, "version": self._image_versions.get(idx, 0),
-                "censored": idx in self._work_cache or idx in self._work_disk,
-                "can_undo": bool(self.history.stacks.get(idx))}
+        return {
+            "ok": changed,
+            "version": self._image_versions.get(idx, 0),
+            "censored": idx in self._work_cache or idx in self._work_disk,
+            "can_undo": bool(self.history.stacks.get(idx)),
+            "mask_invalid": idx in self._mask_invalid,
+            "dataset_status": self._dataset_status.get(idx, ""),
+        }
 
     def undo_censor(self, idx: int, epoch: int | None = None) -> dict[str, Any]:
         with self.lock:
@@ -494,8 +645,23 @@ class StudioState:
             stack = self.history.stacks.get(idx)
             if not stack:
                 return self._edit_status(idx, False)
-            restored = stack[-1].restore(self.get_work(idx))
+            top = stack[-1]
+            restored = top.restore(self.get_work(idx))
             self._publish(idx, restored)
+
+            # 成对恢复选区层与选区有效性
+            if top.prev_mask_valid is not None:
+                if top.prev_mask_valid:
+                    base_m = self.get_mask(idx)
+                    if base_m is None:
+                        base_m = dataset_store.empty_mask_for_image(restored)
+                    restored_mask = top.restore_mask(base_m)
+                    self._publish_mask(idx, restored_mask, valid=True)
+                else:
+                    self._publish_mask(idx, None, valid=False)
+                if top.has_mask_diff and self._dataset_status.get(idx) == "captured":
+                    self._dataset_status[idx] = "dirty"
+
             self.history.discard_last(idx)
             return self._edit_status(idx, True)
 
@@ -564,17 +730,81 @@ class StudioState:
             wm_cfg=snap.config,
         )
 
-    def export_one(
+    def dataset_snapshot(self, idx: int, epoch: int | None = None) -> DatasetSnapshot:
+        with self.lock:
+            self._check_epoch(epoch)
+            if not self.config.get("dataset_enabled", False):
+                raise ValueError("数据集手动留存尚未启用，请先在设置中开启")
+            orig = self.get_orig(idx)
+            valid = idx not in self._mask_invalid
+            mask = self.get_mask(idx) if valid else None
+            return DatasetSnapshot(
+                epoch=self.file_epoch,
+                version=self._image_versions.get(idx, 0),
+                source=self.files[idx],
+                expected_shape=(orig.shape[0], orig.shape[1]),
+                mask=mask.copy() if mask is not None else None,
+                mask_valid=valid,
+                dataset_dir=self.resolved_dataset_dir(),
+                contributor_id=self.resolved_contributor_id(),
+            )
+
+    def capture_dataset_from_snapshot(
         self,
         idx: int,
+        snap: DatasetSnapshot,
+        *,
+        overwrite_mask: bool = False,
+    ) -> dict[str, Any]:
+        if not snap.mask_valid or snap.mask is None:
+            msg = "该图选区不可用（已有打码或旧工程缺少历史选区，不能猜成负样本；如需留存请先重置原图再重新打码）"
+            with self.lock:
+                if snap.epoch == self.file_epoch:
+                    self._dataset_status[idx] = "failed"
+                    self._dataset_error[idx] = msg
+            return {"ok": False, "needs_overwrite_confirm": False, "message": msg}
+
+        try:
+            with self.dataset_lock:
+                res = dataset_store.capture_sample(
+                    dataset_dir=snap.dataset_dir,
+                    source_path=snap.source,
+                    expected_shape=snap.expected_shape,
+                    mask=snap.mask,
+                    contributor_id=snap.contributor_id,
+                    overwrite_mask=overwrite_mask,
+                )
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"
+            with self.lock:
+                if snap.epoch == self.file_epoch:
+                    self._dataset_status[idx] = "failed"
+                    self._dataset_error[idx] = msg
+            return {"ok": False, "needs_overwrite_confirm": False, "message": msg}
+
+        with self.lock:
+            if snap.epoch == self.file_epoch:
+                if res.get("ok"):
+                    if snap.version == self._image_versions.get(idx, 0):
+                        self._dataset_status[idx] = "captured"
+                    else:
+                        self._dataset_status[idx] = "dirty"
+                    self._dataset_error.pop(idx, None)
+                elif not res.get("needs_overwrite_confirm"):
+                    self._dataset_status[idx] = "failed"
+                    self._dataset_error[idx] = res.get("message", "留存失败")
+        return res
+
+    def export_one_from_snapshot(
+        self,
+        idx: int,
+        snap: OutputSnapshot,
         out_dir: Path,
         counter: int,
         template_override: str | None = None,
         upscale: bool | None = None,
         upscale_model: str | None = None,
-        epoch: int | None = None,
     ) -> Path:
-        snap = self.snapshot(idx, epoch)
         do_up = bool(snap.config.get("upscale_enabled", False)) if upscale is None else bool(upscale)
         composed = self.compose_for_output(snap, upscale=do_up, upscale_model=upscale_model)
         fmt = str(snap.config.get("format", "jpg")).lower()
@@ -590,6 +820,24 @@ class StudioState:
                     and snap.boxes == self.text_boxes.get(idx, [])):
                 self._exported_indices.add(idx)
         return target
+
+    def export_one(
+        self,
+        idx: int,
+        out_dir: Path,
+        counter: int,
+        template_override: str | None = None,
+        upscale: bool | None = None,
+        upscale_model: str | None = None,
+        epoch: int | None = None,
+    ) -> Path:
+        snap = self.snapshot(idx, epoch)
+        return self.export_one_from_snapshot(
+            idx, snap, out_dir, counter,
+            template_override=template_override,
+            upscale=upscale,
+            upscale_model=upscale_model,
+        )
 
     def create_task(self, title: str) -> str:
         tid = uuid.uuid4().hex[:12]
@@ -706,6 +954,26 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/image/"):
                 idx = int(path.split("/")[-1])
                 layer = (qs.get("layer", ["work"])[0] or "work").lower()
+                if layer == "mask":
+                    mask = STATE.get_mask(idx)
+                    if mask is None:
+                        orig = STATE.get_orig(idx)
+                        h, w = orig.shape[:2]
+                        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+                    else:
+                        h, w = mask.shape[:2]
+                        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+                        # BGRA: 亮洋红半透明选区预览（仅视觉参考）
+                        rgba[:, :, 0] = 180
+                        rgba[:, :, 1] = 60
+                        rgba[:, :, 2] = 255
+                        rgba[:, :, 3] = (mask.astype(np.uint16) * 145 // 255).astype(np.uint8)
+                    ok, buf = cv2.imencode(".png", rgba, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                    if not ok:
+                        self.send_error(500)
+                        return
+                    self._send_bytes(buf.tobytes(), "image/png")
+                    return
                 if layer == "orig":
                     img = STATE.get_orig(idx)
                 elif layer == "composed":
@@ -758,6 +1026,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                         "version": STATE._image_versions.get(idx, 0),
                         "boxes": STATE.text_boxes.get(idx, []),
                         "can_undo": bool(STATE.history.stacks.get(idx)),
+                        "mask_invalid": idx in STATE._mask_invalid,
+                        "dataset_status": STATE._dataset_status.get(idx, ""),
+                        "dataset_error": STATE._dataset_error.get(idx, ""),
                     })
                 return
 
@@ -879,10 +1150,17 @@ class StudioHandler(BaseHTTPRequestHandler):
                 erase = bool(body.get("erase", False))
                 solid_color = str(body.get("solid_color", STATE.config.get("solid_color", "#000000")))
 
-                result = STATE.edit(idx, lambda work: brush_censor.apply_brush_stroke(
-                    work, STATE.get_orig(idx), points, radius=radius, effect=effect,
-                    strength=strength, feather=feather, erase=erase, solid_color=solid_color,
-                ), epoch=body.get("epoch"))
+                result = STATE.edit(
+                    idx,
+                    lambda work: brush_censor.apply_brush_stroke(
+                        work, STATE.get_orig(idx), points, radius=radius, effect=effect,
+                        strength=strength, feather=feather, erase=erase, solid_color=solid_color,
+                    ),
+                    epoch=body.get("epoch"),
+                    mask_op=lambda m: dataset_store.apply_brush_to_mask(
+                        m, points, radius=radius, feather=feather, erase=erase
+                    ),
+                )
                 self._send_json(result)
                 return
 
@@ -891,8 +1169,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                 box = body["box"]
                 effect = str(body.get("effect", STATE.config.get("effect", "mosaic")))
                 strength = int(body.get("strength", STATE.config.get("strength", 5)))
-                self._send_json(STATE.edit(idx, lambda work: core.apply_effect(
-                    work, box, effect=effect, strength=strength), epoch=body.get("epoch")))
+                self._send_json(STATE.edit(
+                    idx,
+                    lambda work: core.apply_effect(work, box, effect=effect, strength=strength),
+                    epoch=body.get("epoch"),
+                    mask_op=lambda m: dataset_store.apply_rect_to_mask(m, box),
+                ))
                 return
 
             if path == "/api/censor/auto":
@@ -903,13 +1185,22 @@ class StudioHandler(BaseHTTPRequestHandler):
                 cls_map = body.get("classes", STATE.config.get("classes", {}))
                 enabled = {int(k) for k, v in cls_map.items() if v}
 
+                details: dict[str, Any] = {}
+                applied_boxes: list[Any] = []
+
                 def apply_auto(work):
                     STATE.engine.conf = conf
                     applied, dets = STATE.engine.detect_and_apply(work, enabled, effect=effect, strength=strength)
                     details.update(applied=applied, detections=dets)
+                    applied_boxes.clear()
+                    applied_boxes.extend(d["bbox"] for d in dets if d.get("applied"))
 
-                details = {}
-                result = STATE.edit(idx, apply_auto, epoch=body.get("epoch"))
+                result = STATE.edit(
+                    idx,
+                    apply_auto,
+                    epoch=body.get("epoch"),
+                    mask_op=lambda m: dataset_store.apply_boxes_to_mask(m, applied_boxes),
+                )
                 self._send_json({**result, **details, "changed": result["ok"], "ok": True})
                 return
 
@@ -920,7 +1211,11 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path == "/api/censor/reset":
                 idx = int(body["idx"])
                 self._send_json(STATE.edit(
-                    idx, lambda work: np.copyto(work, STATE.get_orig(idx)), epoch=body.get("epoch")))
+                    idx,
+                    lambda work: np.copyto(work, STATE.get_orig(idx)),
+                    epoch=body.get("epoch"),
+                    reset_mask=True,
+                ))
                 return
 
             # -------------------- 独立字框操作 --------------------
@@ -1346,6 +1641,202 @@ class StudioHandler(BaseHTTPRequestHandler):
 
                 threading.Thread(target=_export_worker, daemon=True).start()
                 self._send_json({"ok": True, "task_id": tid})
+                return
+
+            # -------------------- 数据集手动留存（默认关闭） --------------------
+
+            if path == "/api/dataset/config":
+                with STATE.lock:
+                    was_enabled = bool(STATE.config.get("dataset_enabled", False))
+                    if "dataset_enabled" in body:
+                        STATE.config["dataset_enabled"] = bool(body["dataset_enabled"])
+                    if "dataset_dir" in body:
+                        STATE.config["dataset_dir"] = str(body["dataset_dir"] or "").strip()
+                    if "dataset_show_mask_overlay" in body:
+                        STATE.config["dataset_show_mask_overlay"] = bool(body["dataset_show_mask_overlay"])
+                    if "contributor_mode" in body:
+                        mode = str(body["contributor_mode"] or "auto")
+                        if mode not in ("owner", "custom", "auto"):
+                            raise ValueError("无效的贡献者模式")
+                        STATE.config["contributor_mode"] = mode
+
+                    now_enabled = bool(STATE.config.get("dataset_enabled", False))
+                    mode = str(STATE.config.get("contributor_mode", "auto"))
+
+                    if "contributor_id" in body and mode == "custom":
+                        STATE.config["contributor_id"] = dataset_store.validate_contributor_id(
+                            body["contributor_id"], allow_empty=True
+                        )
+
+                    # 仅在启用且选择自动匿名 ID、且尚未生成时，按规范生成并持久化 hw<8hex>
+                    if now_enabled and mode == "auto":
+                        cur_cid = str(STATE.config.get("contributor_id", "") or "").strip()
+                        if not cur_cid or not cur_cid.startswith("hw"):
+                            STATE.config["contributor_id"] = dataset_store.generate_auto_contributor_id()
+
+                    # 中途开启留存：对当前已有打码修改但无选区记录的图片标记为「选区不可用」，绝不猜成负样本
+                    if now_enabled and not was_enabled:
+                        for i in (set(STATE._work_cache.keys()) | set(STATE._work_disk.keys())):
+                            if i not in STATE._mask_cache and i not in STATE._mask_disk:
+                                STATE._mask_invalid.add(i)
+
+                    STATE.save_config()
+                    ds_dir = STATE.resolved_dataset_dir()
+                    summary_ds = {
+                        "enabled": now_enabled,
+                        "dir": str(ds_dir),
+                        "contributor_mode": mode,
+                        "contributor_id": STATE.resolved_contributor_id(),
+                        "stats": dataset_store.get_dataset_stats(ds_dir) if now_enabled else None,
+                    }
+                self._send_json({"ok": True, "config": STATE.config, "dataset": summary_ds, "state": STATE.get_summary()})
+                return
+
+            if path == "/api/dataset/capture_one":
+                idx = int(body["idx"])
+                epoch = body.get("epoch")
+                save_output = bool(body.get("save_output", False))
+                overwrite_mask = bool(body.get("overwrite_mask", False))
+
+                if save_output:
+                    out_dir_str = str(body.get("output_dir") or STATE.config.get("output_dir") or "").strip()
+                    if not out_dir_str:
+                        raise ValueError("请先设置输出文件夹")
+                    out_dir = Path(out_dir_str)
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    with STATE.export_lock:
+                        with STATE.lock:
+                            out_snap = STATE.snapshot(idx, epoch)
+                            ds_snap = STATE.dataset_snapshot(idx, epoch)
+                            counter = int(STATE.config.get("name_counter", 1))
+                        # 先执行成品保存，失败时中止组合动作不留存
+                        saved_path = STATE.export_one_from_snapshot(idx, out_snap, out_dir, counter)
+                        with STATE.lock:
+                            STATE.config["name_counter"] = counter + 1
+                            STATE.save_config()
+                    # 成品已保存；样本留存独立执行，失败不回滚成品
+                    cap = STATE.capture_dataset_from_snapshot(idx, ds_snap, overwrite_mask=overwrite_mask)
+                    ds_dir = STATE.resolved_dataset_dir()
+                    self._send_json({
+                        "ok": True,
+                        "saved_path": str(saved_path),
+                        "next_counter": counter + 1,
+                        "capture": cap,
+                        "dataset_status": STATE._dataset_status.get(idx, ""),
+                        "mask_invalid": idx in STATE._mask_invalid,
+                        "stats": dataset_store.get_dataset_stats(ds_dir),
+                    })
+                    return
+
+                # 仅留存模式：不导出成品，不占用编号
+                ds_snap = STATE.dataset_snapshot(idx, epoch)
+                cap = STATE.capture_dataset_from_snapshot(idx, ds_snap, overwrite_mask=overwrite_mask)
+                ds_dir = STATE.resolved_dataset_dir()
+                self._send_json({
+                    "ok": bool(cap.get("ok")),
+                    "capture": cap,
+                    "dataset_status": STATE._dataset_status.get(idx, ""),
+                    "mask_invalid": idx in STATE._mask_invalid,
+                    "stats": dataset_store.get_dataset_stats(ds_dir),
+                })
+                return
+
+            if path == "/api/dataset/capture_batch":
+                req_indices = body.get("indices")
+                overwrite_mask = bool(body.get("overwrite_mask", False))
+                with STATE.lock:
+                    if not STATE.config.get("dataset_enabled", False):
+                        raise ValueError("数据集手动留存尚未启用")
+                    if not STATE.files:
+                        raise ValueError("当前没有加载图片")
+                    epoch = body.get("epoch", STATE.file_epoch)
+                    STATE._check_epoch(epoch)
+                    filenames = [f.name for f in STATE.files]
+                    n_files = len(filenames)
+                    if isinstance(req_indices, list):
+                        indices = [int(i) for i in req_indices if 0 <= int(i) < n_files]
+                    else:
+                        indices = list(range(n_files))
+
+                if not indices:
+                    raise ValueError("请先在左侧列表勾选至少一张要留存的图片")
+
+                tid = STATE.create_task("按套批量留存数据集")
+
+                def _batch_capture_worker() -> None:
+                    try:
+                        total = len(indices)
+                        ok_cnt = 0
+                        dedup_cnt = 0
+                        skipped_invalid = 0
+                        need_confirm = 0
+                        failed_list: list[str] = []
+
+                        for step, img_idx in enumerate(indices, 1):
+                            STATE.update_task(
+                                tid,
+                                done=step - 1,
+                                total=total,
+                                message=f"正在校验并留存第 {step}/{total} 张 ({filenames[img_idx]})...",
+                            )
+                            ds_snap = STATE.dataset_snapshot(img_idx, epoch)
+                            if not ds_snap.mask_valid:
+                                skipped_invalid += 1
+                                STATE.capture_dataset_from_snapshot(img_idx, ds_snap, overwrite_mask=overwrite_mask)
+                                continue
+                            res = STATE.capture_dataset_from_snapshot(img_idx, ds_snap, overwrite_mask=overwrite_mask)
+                            if res.get("ok"):
+                                if res.get("deduplicated"):
+                                    dedup_cnt += 1
+                                else:
+                                    ok_cnt += 1
+                            elif res.get("needs_overwrite_confirm"):
+                                need_confirm += 1
+                                failed_list.append(f"{filenames[img_idx]}: {res.get('message')}")
+                            else:
+                                failed_list.append(f"{filenames[img_idx]}: {res.get('message')}")
+
+                        ds_dir = STATE.resolved_dataset_dir()
+                        stats = dataset_store.get_dataset_stats(ds_dir)
+                        summary_parts = [f"新写入 {ok_cnt} 张"]
+                        if dedup_cnt:
+                            summary_parts.append(f"无变化跳过 {dedup_cnt} 张")
+                        if skipped_invalid:
+                            summary_parts.append(f"选区不可用跳过 {skipped_invalid} 张")
+                        if need_confirm:
+                            summary_parts.append(f"需单张确认覆盖 {need_confirm} 张")
+                        if len(failed_list) > need_confirm:
+                            summary_parts.append(f"失败 {len(failed_list) - need_confirm} 张")
+
+                        STATE.update_task(
+                            tid,
+                            status="done",
+                            done=total,
+                            total=total,
+                            message="批量留存完成：" + "，".join(summary_parts),
+                            result={
+                                "ok_count": ok_cnt,
+                                "dedup_count": dedup_cnt,
+                                "skipped_invalid": skipped_invalid,
+                                "need_confirm": need_confirm,
+                                "errors": failed_list[:20],
+                                "stats": stats,
+                            },
+                        )
+                    except Exception as exc:
+                        STATE.update_task(tid, status="error", error=str(exc), message=f"批量留存失败: {exc}")
+
+                threading.Thread(target=_batch_capture_worker, daemon=True).start()
+                self._send_json({"ok": True, "task_id": tid})
+                return
+
+            if path == "/api/dataset/package":
+                with STATE.lock:
+                    ds_dir = STATE.resolved_dataset_dir()
+                out_zip = str(body.get("out_zip", "") or "").strip() or None
+                with STATE.dataset_lock:
+                    res = dataset_store.validate_and_package(ds_dir, out_zip_path=out_zip)
+                self._send_json(res)
                 return
 
             if path == "/api/project/save":

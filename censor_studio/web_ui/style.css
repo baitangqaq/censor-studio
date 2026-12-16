@@ -1433,3 +1433,103 @@ input[type="color"] {
   from { opacity: 0; transform: translateY(10px); }
   to { opacity: 1; transform: translateY(0); }
 }
+
+/* ==================== 训练数据集手动留存 ==================== */
+.badge-ds-captured {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+.badge-ds-dirty {
+  background: rgba(245, 158, 11, 0.24);
+  color: #fcd34d;
+}
+.badge-ds-failed {
+  background: rgba(239, 68, 68, 0.24);
+  color: #fca5a5;
+}
+.badge-ds-invalid {
+  background: rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+}
+.badge-ds-off {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-muted);
+}
+.badge-ds-on {
+  background: rgba(16, 185, 129, 0.24);
+  color: #6ee7b7;
+}
+
+.btn-dataset {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #a7f3d0;
+}
+.btn-dataset:hover {
+  background: rgba(16, 185, 129, 0.26);
+  border-color: #10b981;
+  color: #ecfdf5;
+}
+.btn-dataset-primary {
+  background: #059669;
+  border-color: #059669;
+  color: #fff;
+  font-weight: 600;
+}
+.btn-dataset-primary:hover {
+  background: #047857;
+  border-color: #047857;
+}
+
+.dataset-bar {
+  min-height: 34px;
+  background: rgba(16, 185, 129, 0.08);
+  border-top: 1px solid rgba(16, 185, 129, 0.3);
+  padding: 4px 10px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  user-select: none;
+}
+.dataset-bar-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #6ee7b7;
+  margin-right: 2px;
+}
+.dataset-bar-overlay {
+  margin-left: 4px;
+  font-size: 11.5px;
+}
+.dataset-bar-stat {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+
+.dataset-export-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dataset-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dataset-meta-box {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+.dataset-meta-box code {
+  color: #6ee7b7;
+  font-family: Consolas, monospace;
+}
+.dataset-meta-box b {
+  color: var(--text);
+}
