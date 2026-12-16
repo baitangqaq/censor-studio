@@ -1,4 +1,5 @@
 """运行 python -m unittest discover -s tests -v。仅使用临时目录和合成图片。"""
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import sys
@@ -13,7 +14,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 import requests
-from PIL import Image
+from PIL import Image, ImageOps
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "censor_studio"))
 import dataset_store
@@ -259,11 +260,18 @@ class DatasetTests(unittest.TestCase):
         self.assertTrue(res_ov["capture"]["overwritten"])
         self.assertEqual(list((self.ds_dir / "masks").glob(f"{cap1['sample_id']}_extra_*.png")), [])
 
-        # 5. 已留存正样本重置为空后，禁止被负样本悄悄覆盖（需显式确认）
+        # 5. 已留存正样本重置为空后，即使显式传 overwrite_mask 也禁止被负样本覆盖
         self.post("censor/reset", idx=0)
         res_neg_block = self.post("dataset/capture_one", idx=0, save_output=False)
         self.assertFalse(res_neg_block["ok"])
-        self.assertTrue(res_neg_block["capture"]["needs_overwrite_confirm"])
+        self.assertFalse(res_neg_block["capture"]["needs_overwrite_confirm"])
+        protected = mask_out.read_bytes()
+        blocked = self.post("dataset/capture_one", idx=0, overwrite_mask=True)
+        self.assertFalse(blocked["capture"]["ok"])
+        self.assertFalse(blocked["capture"]["needs_overwrite_confirm"])
+        self.assertEqual(mask_out.read_bytes(), protected)
+        self.assertEqual(blocked["stats"]["positives"], 1)
+        self.assertEqual(self.post("dataset/package")["positives"], 1)
         self.assertIn("正样本", res_neg_block["capture"]["message"])
 
         # 6. 未打码图 1 作为负样本执行「保存并留存」
@@ -286,6 +294,141 @@ class DatasetTests(unittest.TestCase):
         self.assertTrue(Path(res_bmp["saved_path"]).exists())
         self.assertFalse(res_bmp["capture"]["ok"])
         self.assertIn(".bmp", res_bmp["capture"]["message"])
+
+    def test_replaced_source_blocked_after_reorder_eviction_and_reload(self):
+        self.enable_dataset()
+        self.post("censor/rect", idx=0, box=[8, 9, 70, 60])
+        self.post("reorder", order=[1, 0, 2], epoch=self.state.file_epoch)
+        project = self.root / "identity.cstudio.json"
+        self.post("project/save", path=str(project))
+        source = self.inputs / "A.png"
+        original = source.read_bytes()
+        web.core.write_image(np.zeros_like(self.state.get_orig(1)), source)
+        # 已经成功导出的成品须保留，原图替换只导致留存失败。
+        result = self.post("dataset/capture_one", idx=1, save_output=True)
+        self.assertTrue(Path(result["saved_path"]).is_file())
+        self.assertFalse(result["capture"]["ok"])
+        self.assertIn("源文件内容已改变", result["capture"]["message"])
+        self.state._orig_cache.clear()
+        self.assertFalse(self.post("dataset/capture_one", idx=1)["ok"])
+        self.assertFalse(self.ds_dir.exists())
+        with self.assertRaisesRegex(ValueError, "原图内容已改变"):
+            web.project_files.load(self.state, project)
+        source.write_bytes(original)
+        self.post("project/load", path=str(project))
+        self.assertTrue(self.post("dataset/capture_one", idx=1)["ok"])
+
+    def test_exif_storage_coordinates_and_package(self):
+        self.enable_dataset()
+        folder = self.root / "exif"
+        folder.mkdir()
+        rng = np.random.default_rng(2)
+        originals = {}
+        for orientation in range(1, 9):
+            # 包含镜像、长宽互换和仅按尺寸无法识别的方图。
+            h = 64 if orientation == 8 else 48
+            pic = Image.fromarray(rng.integers(0, 256, (h, 64, 3), np.uint8))
+            exif = pic.getexif()
+            exif[274] = orientation
+            pic.save(folder / f"{orientation}.jpg", exif=exif)
+        self.state.open_folder(str(folder))
+        for idx, source in enumerate(self.state.files):
+            with self.subTest(orientation=idx + 1):
+                self.post("censor/rect", idx=idx, box=[3, 7, 21, 13])
+                cap = self.post("dataset/capture_one", idx=idx)["capture"]
+                self.assertTrue(cap["ok"], cap)
+                with Image.open(source) as orig, Image.open(self.ds_dir / cap["mask_rel"]) as mask:
+                    self.assertEqual(mask.size, orig.size)
+                    self.assertEqual(mask.mode, "L")
+                    mask.getexif()[274] = orig.getexif()[274]
+                    np.testing.assert_array_equal(np.array(ImageOps.exif_transpose(mask)), self.state.get_mask(idx))
+                originals[cap["image_rel"]] = source.read_bytes()
+                if idx == 5:
+                    rotated_mask = self.ds_dir / cap["mask_rel"]
+        result = self.post("dataset/package")
+        self.assertEqual(result["positives"], 8)
+        with zipfile.ZipFile(result["zip_path"]) as z:
+            for line in z.read("dataset/records.jsonl").splitlines():
+                rec = json.loads(line)
+                raw = z.read("dataset/" + rec["image_rel"])
+                self.assertEqual(raw, originals[rec["image_rel"]])
+                with Image.open(io.BytesIO(raw)) as source:
+                    self.assertEqual(source.size, (rec["width"], rec["height"]))
+                    with Image.open(io.BytesIO(z.read("dataset/" + rec["mask_rel"]))) as mask:
+                        self.assertEqual(source.size, mask.size)
+        # 旧版误用显示尺寸的选区不能继续通过打包校验。
+        web.core.write_image(np.zeros((64, 48), np.uint8), rotated_mask)
+        with self.assertRaisesRegex(ValueError, "蒙版尺寸不符"):
+            dataset_store.validate_and_package(self.ds_dir)
+
+    def test_protected_batch_and_legacy_stats(self):
+        self.enable_dataset()
+        self.post("censor/rect", idx=0, box=[8, 9, 45, 60])
+        cap = self.post("dataset/capture_one", idx=0)["capture"]
+        self.post("censor/reset", idx=0)
+        batch = self.post("dataset/capture_batch", indices=[0], overwrite_mask=True)
+        task = self.poll_task(batch["task_id"])
+        self.assertEqual(task["result"]["ok_count"], 0)
+        self.assertEqual(task["result"]["stats"]["positives"], 1)
+        records = self.ds_dir / "records.jsonl"
+        record = json.loads(records.read_text(encoding="utf8"))
+        # 模拟旧版曾经显式清空选区的样本，核对界面与交付包。
+        record["is_positive"] = False
+        with records.open("a", encoding="utf8") as f:
+            f.write(json.dumps(record) + "\n")
+        web.core.write_image(np.zeros((128, 160), np.uint8), self.ds_dir / cap["mask_rel"])
+        stats = dataset_store.get_dataset_stats(self.ds_dir)
+        self.assertEqual(stats["negatives"], 1)
+        self.assertEqual(self.post("dataset/package")["negatives"], 1)
+
+    def test_dataset_target_change_ignores_late_completion(self):
+        self.enable_dataset()
+        self.post("censor/rect", idx=0, box=[8, 9, 45, 60])
+        self.post("dataset/capture_one", idx=0)
+        old = self.state.dataset_snapshot(0)
+        self.post("dataset/config", dataset_show_mask_overlay=True)
+        self.assertEqual(self.state._dataset_status[0], "captured")
+        other = self.root / "other"
+        changed = self.post("dataset/config", dataset_dir=str(other))
+        self.assertEqual(changed["dataset"]["stats"]["samples"], 0)
+        self.assertEqual(changed["state"]["images"][0]["dataset_status"], "")
+        self.state.capture_dataset_from_snapshot(0, old)
+        self.assertFalse(self.state._dataset_status)
+        with self.assertRaises(requests.HTTPError) as stale:
+            self.post("dataset/capture_one", idx=0, dataset_version=old.dataset_version)
+        self.assertEqual(stale.exception.response.status_code, 409)
+        self.assertFalse(other.exists())
+        self.assertTrue(self.post("dataset/capture_one", idx=0)["ok"])
+        self.post("censor/reset", idx=0)
+        self.assertFalse(self.post("dataset/capture_one", idx=0)["ok"])
+        self.assertTrue(self.state._dataset_error)
+        self.post("dataset/config", contributor_id="alice")
+        self.assertFalse(self.state._dataset_error)
+        self.assertFalse(self.state._dataset_status)
+
+    def test_combined_capture_during_render_change(self):
+        self.enable_dataset()
+        self.post("censor/rect", idx=0, box=[8, 9, 45, 60])
+        started, resume = threading.Event(), threading.Event()
+        write = web.core.write_image
+
+        def slow_write(*args, **kwargs):
+            started.set()
+            self.assertTrue(resume.wait(5))
+            write(*args, **kwargs)
+
+        with patch.object(web.core, "write_image", slow_write), ThreadPoolExecutor(1) as pool:
+            save = pool.submit(self.post, "dataset/capture_one", idx=0, save_output=True)
+            try:
+                self.assertTrue(started.wait(5))
+                self.post("config", wm_opacity=36)
+            finally:
+                resume.set()
+            res = save.result()
+        self.assertTrue(res["capture"]["ok"])
+        self.assertTrue(Path(res["saved_path"]).exists())
+        self.assertFalse(res["exported"])
+        self.assertNotIn(0, self.state._exported_indices)
 
     def test_batch_capture_and_project_v2_mask_roundtrip(self):
         # 图 0 先在关闭状态下打码（后续变 mask_invalid），再开启留存，再打码图 1

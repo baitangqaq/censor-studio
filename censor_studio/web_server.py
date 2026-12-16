@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 import mimetypes
 import os
@@ -176,9 +177,22 @@ def _format_output_filename(template: str, orig_path: Path, counter: int, ext: s
     return f"{out}.{ext}"
 
 
+# 仅跟踪会改变成品内容的设置。画笔、撤销预算和自动递增的文件名序号不影响已存标记。
+RENDER_KEYS = {
+    "format", "quality", "upscale_enabled", "upscale_model",
+    "text_font", "text_size", "text_color", "text_stroke", "text_align",
+    "wm_enabled", "wm_path", "wm_position", "wm_opacity", "wm_scale",
+}
+
+
+class StaleState(ValueError):
+    pass
+
+
 @dataclass
 class OutputSnapshot:
     epoch: int
+    render_version: int
     version: int
     source: Path
     work: np.ndarray
@@ -192,6 +206,8 @@ class OutputSnapshot:
 @dataclass
 class DatasetSnapshot:
     epoch: int
+    dataset_version: int
+    source_sha256: str
     version: int
     source: Path
     expected_shape: tuple[int, int]
@@ -217,6 +233,8 @@ class StudioState:
 
         # LRU 原图缓存 & 修改图磁盘暂存目录（防止 200+ 大图内存暴涨）
         self._tmp_dir = Path(tempfile.mkdtemp(prefix="cstudio_web_"))
+        self.source_hashes: dict[int, str] = {}
+        self.dataset_version = 0
         self._orig_cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._work_cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._work_disk: dict[int, Path] = {}
@@ -230,6 +248,7 @@ class StudioState:
         self.export_lock = threading.Lock()
         self.dataset_lock = threading.Lock()
         self.file_epoch = 0
+        self.render_version = 0
         self._image_versions: dict[int, int] = {}
         self._thumb_cache: OrderedDict[int, bytes] = OrderedDict()
         self._exported_indices: set[int] = set()
@@ -298,6 +317,7 @@ class StudioState:
                 self._fonts_loaded = True
                 if not self.default_font and result:
                     self.default_font = result[0]["path"]
+                    self.invalidate_render()
         except Exception:
             with self.lock:
                 self._fonts_loaded = True
@@ -343,6 +363,7 @@ class StudioState:
             self.files = files
             self.dims.clear()
             self._orig_cache.clear()
+            self.source_hashes.clear()
             self._work_cache.clear()
             for path in self._work_disk.values():
                 try:
@@ -375,15 +396,17 @@ class StudioState:
             return sorted(files, key=lambda f: f.stat().st_mtime)
         return sorted(files, key=_natural_key)
 
-    def reorder(self, new_order: list[int]) -> dict[str, Any]:
+    def reorder(self, new_order: list[int], epoch: int | None = None) -> dict[str, Any]:
         """按指定的旧索引排列无损重排图片顺序（保留所有打码、字框、撤销栈与导出标记）。"""
         with self.lock:
+            self._check_epoch(epoch)
             n = len(self.files)
             if len(new_order) != n or sorted(new_order) != list(range(n)):
                 raise ValueError("无效的图片排序序列")
             self.file_epoch += 1
             mapping = {old_i: new_i for new_i, old_i in enumerate(new_order)}
             self.files = [self.files[old_i] for old_i in new_order]
+            self.source_hashes = {mapping[k]: v for k, v in self.source_hashes.items()}
             self.dims = {mapping[k]: v for k, v in self.dims.items() if k in mapping}
             self.text_boxes = {mapping[k]: v for k, v in self.text_boxes.items() if k in mapping}
             self._work_disk = {mapping[k]: v for k, v in self._work_disk.items() if k in mapping}
@@ -403,8 +426,9 @@ class StudioState:
             summary["mapping"] = {str(k): v for k, v in mapping.items()}
             return summary
 
-    def resort(self, mode: str) -> dict[str, Any]:
+    def resort(self, mode: str, epoch: int | None = None) -> dict[str, Any]:
         with self.lock:
+            self._check_epoch(epoch)
             if not self.files:
                 self.config["sort_mode"] = mode
                 self.save_config()
@@ -415,7 +439,7 @@ class StudioState:
             new_order = [old_index_by_path[p] for p in new_paths]
             self.config["sort_mode"] = mode
             self.save_config()
-        return self.reorder(new_order)
+            return self.reorder(new_order, epoch)
 
     def get_summary(self) -> dict[str, Any]:
         with self.lock:
@@ -438,6 +462,7 @@ class StudioState:
             ds_dir = self.resolved_dataset_dir()
             return {
                 "epoch": self.file_epoch,
+                "render_version": self.render_version,
                 "folder": self.folder,
                 "count": len(self.files),
                 "images": img_list,
@@ -456,6 +481,7 @@ class StudioState:
                     "device": self.upscaler.device_info(),
                 },
                 "dataset": {
+                    "version": self.dataset_version,
                     "enabled": ds_enabled,
                     "dir": str(ds_dir),
                     "contributor_mode": str(self.config.get("contributor_mode", "auto")),
@@ -474,7 +500,14 @@ class StudioState:
                 self._orig_cache.move_to_end(idx)
                 return self._orig_cache[idx]
             path = self.files[idx]
-            img = core.read_image_bgr(path)
+            # 摘要和解码使用同一份字节。图片缓存淘汰后仍保留首次读取的身份。
+            raw = path.read_bytes()
+            img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                raise ValueError(f"无法读取图片: {path}")
+            digest = hashlib.sha256(raw).hexdigest()
+            if self.source_hashes.setdefault(idx, digest) != digest:
+                raise ValueError(f"源文件内容已改变，请恢复原图或重新打开图包：{path.name}")
             self.dims[idx] = (img.shape[1], img.shape[0])
             self._orig_cache[idx] = img
             while len(self._orig_cache) > 12:
@@ -529,8 +562,10 @@ class StudioState:
                 if m is not None and m.ndim == 2 and m.dtype == np.uint8:
                     self._cache_mask(idx, m)
                     return m
-            orig = self.get_orig(idx)
-            return dataset_store.empty_mask_for_image(orig)
+            if idx not in self.dims:
+                self.get_orig(idx)
+            width, height = self.dims[idx]
+            return np.zeros((height, width), np.uint8)
 
     def _cache_mask(self, idx: int, mask: np.ndarray) -> None:
         if idx not in self._mask_cache and len(self._mask_cache) >= 10:
@@ -579,7 +614,7 @@ class StudioState:
 
     def _check_epoch(self, epoch: int | None) -> None:
         if epoch is not None and self.file_epoch != epoch:
-            raise ValueError("图包或顺序已改变，请刷新页面后重试")
+            raise StaleState("图包或顺序已改变，请刷新页面后重试")
 
     def edit(
         self,
@@ -636,6 +671,7 @@ class StudioState:
             "censored": idx in self._work_cache or idx in self._work_disk,
             "can_undo": bool(self.history.stacks.get(idx)),
             "mask_invalid": idx in self._mask_invalid,
+            "dataset_version": self.dataset_version,
             "dataset_status": self._dataset_status.get(idx, ""),
         }
 
@@ -670,6 +706,16 @@ class StudioState:
             self._exported_indices.discard(idx)
         self.text_boxes[idx] = boxes
 
+    def invalidate_render(self) -> None:
+        # 调用方在会话锁内修改样式并递增版本。即使参数改回原值，旧导出也不能覆盖新状态。
+        self.render_version += 1
+        self._exported_indices.clear()
+
+    def set_roles(self, roles: list[dict]) -> None:
+        if roles != self.roles:
+            self.invalidate_render()
+            self.roles = roles
+
     def get_watermark_rgba(self) -> np.ndarray | None:
         wm_path = str(self.config.get("wm_path", "") or "").strip()
         if not self.config.get("wm_enabled") or not wm_path or not Path(wm_path).exists():
@@ -686,7 +732,7 @@ class StudioState:
         models = upscaler_core.list_upscaler_models()
         if not models:
             return None
-        want = (model_name or self.config.get("upscale_model") or "").strip()
+        want = (model_name or "").strip()
         for m in models:
             if m["name"] == want or m["path"] == want:
                 return Path(m["path"])
@@ -696,7 +742,7 @@ class StudioState:
         with self.lock:
             self._check_epoch(epoch)
             return OutputSnapshot(
-                self.file_epoch, self._image_versions.get(idx, 0), self.files[idx],
+                self.file_epoch, self.render_version, self._image_versions.get(idx, 0), self.files[idx],
                 self.get_work(idx), copy.deepcopy(self.text_boxes.get(idx, [])),
                 copy.deepcopy(self.roles_map()), dict(self.config), self.default_font,
                 self.get_watermark_rgba(),
@@ -730,19 +776,26 @@ class StudioState:
             wm_cfg=snap.config,
         )
 
-    def dataset_snapshot(self, idx: int, epoch: int | None = None) -> DatasetSnapshot:
+    def dataset_snapshot(self, idx: int, epoch: int | None = None,
+                         dataset_version: int | None = None) -> DatasetSnapshot:
         with self.lock:
             self._check_epoch(epoch)
             if not self.config.get("dataset_enabled", False):
                 raise ValueError("数据集手动留存尚未启用，请先在设置中开启")
-            orig = self.get_orig(idx)
+            if dataset_version is not None and dataset_version != self.dataset_version:
+                raise StaleState("留存目录或身份已改变，请重新确认")
+            if idx not in self.dims:
+                self.get_orig(idx)
+            width, height = self.dims[idx]
             valid = idx not in self._mask_invalid
             mask = self.get_mask(idx) if valid else None
             return DatasetSnapshot(
                 epoch=self.file_epoch,
                 version=self._image_versions.get(idx, 0),
                 source=self.files[idx],
-                expected_shape=(orig.shape[0], orig.shape[1]),
+                expected_shape=(height, width),
+                dataset_version=self.dataset_version,
+                source_sha256=self.source_hashes[idx],
                 mask=mask.copy() if mask is not None else None,
                 mask_valid=valid,
                 dataset_dir=self.resolved_dataset_dir(),
@@ -759,7 +812,7 @@ class StudioState:
         if not snap.mask_valid or snap.mask is None:
             msg = "该图选区不可用（已有打码或旧工程缺少历史选区，不能猜成负样本；如需留存请先重置原图再重新打码）"
             with self.lock:
-                if snap.epoch == self.file_epoch:
+                if snap.epoch == self.file_epoch and snap.dataset_version == self.dataset_version:
                     self._dataset_status[idx] = "failed"
                     self._dataset_error[idx] = msg
             return {"ok": False, "needs_overwrite_confirm": False, "message": msg}
@@ -770,6 +823,7 @@ class StudioState:
                     dataset_dir=snap.dataset_dir,
                     source_path=snap.source,
                     expected_shape=snap.expected_shape,
+                    expected_sha256=snap.source_sha256,
                     mask=snap.mask,
                     contributor_id=snap.contributor_id,
                     overwrite_mask=overwrite_mask,
@@ -777,13 +831,13 @@ class StudioState:
         except Exception as exc:
             msg = f"{type(exc).__name__}: {exc}"
             with self.lock:
-                if snap.epoch == self.file_epoch:
+                if snap.epoch == self.file_epoch and snap.dataset_version == self.dataset_version:
                     self._dataset_status[idx] = "failed"
                     self._dataset_error[idx] = msg
             return {"ok": False, "needs_overwrite_confirm": False, "message": msg}
 
         with self.lock:
-            if snap.epoch == self.file_epoch:
+            if snap.epoch == self.file_epoch and snap.dataset_version == self.dataset_version:
                 if res.get("ok"):
                     if snap.version == self._image_versions.get(idx, 0):
                         self._dataset_status[idx] = "captured"
@@ -804,7 +858,7 @@ class StudioState:
         template_override: str | None = None,
         upscale: bool | None = None,
         upscale_model: str | None = None,
-    ) -> Path:
+    ) -> tuple[Path, bool, int]:
         do_up = bool(snap.config.get("upscale_enabled", False)) if upscale is None else bool(upscale)
         composed = self.compose_for_output(snap, upscale=do_up, upscale_model=upscale_model)
         fmt = str(snap.config.get("format", "jpg")).lower()
@@ -815,11 +869,13 @@ class StudioState:
         target = core.unique_path(out_dir / fname)
         core.write_image(composed, target, quality=quality)
         with self.lock:
-            if (snap.epoch == self.file_epoch
-                    and snap.version == self._image_versions.get(idx, 0)
-                    and snap.boxes == self.text_boxes.get(idx, [])):
+            current = (snap.epoch == self.file_epoch
+                       and snap.render_version == self.render_version
+                       and snap.version == self._image_versions.get(idx, 0)
+                       and snap.boxes == self.text_boxes.get(idx, []))
+            if current:
                 self._exported_indices.add(idx)
-        return target
+            return target, current, self.render_version
 
     def export_one(
         self,
@@ -830,8 +886,11 @@ class StudioState:
         upscale: bool | None = None,
         upscale_model: str | None = None,
         epoch: int | None = None,
-    ) -> Path:
+        expected_render: int | None = None,
+    ) -> tuple[Path, bool, int]:
         snap = self.snapshot(idx, epoch)
+        if expected_render is not None and snap.render_version != expected_render:
+            raise StaleState("导出设置已更改，请重新批量导出")
         return self.export_one_from_snapshot(
             idx, snap, out_dir, counter,
             template_override=template_override,
@@ -1027,6 +1086,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                         "boxes": STATE.text_boxes.get(idx, []),
                         "can_undo": bool(STATE.history.stacks.get(idx)),
                         "mask_invalid": idx in STATE._mask_invalid,
+                        "dataset_version": STATE.dataset_version,
                         "dataset_status": STATE._dataset_status.get(idx, ""),
                         "dataset_error": STATE._dataset_error.get(idx, ""),
                     })
@@ -1096,30 +1156,38 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json(summary)
                 return
 
+            if path in ("/api/sort", "/api/reorder") and type(body.get("epoch")) is not int:
+                raise StaleState("缺少有效的图包版本，请刷新页面后重试")
+
             if path == "/api/sort":
                 mode = str(body.get("sort_mode", "name"))
-                self._send_json(STATE.resort(mode))
+                self._send_json(STATE.resort(mode, body["epoch"]))
                 return
 
             if path == "/api/reorder":
                 order = [int(x) for x in body.get("order", [])]
-                self._send_json(STATE.reorder(order))
+                self._send_json(STATE.reorder(order, body["epoch"]))
                 return
 
             if path == "/api/config":
                 with STATE.lock:
+                    if any(k.startswith(("dataset_", "contributor_")) for k in body):
+                        raise ValueError("请通过 /api/dataset/config 修改数据集配置")
                     if "undo_budget_mb" in body:
                         body["undo_budget_mb"] = max(0, int(body["undo_budget_mb"]))
                         STATE.history.trim(body["undo_budget_mb"])
+                    if any(k in RENDER_KEYS and STATE.config[k] != v for k, v in body.items()):
+                        STATE.invalidate_render()
                     for k, v in body.items():
                         if k in DEFAULT_WEB_CONFIG:
                             STATE.config[k] = v
                     if "conf" in body:
                         STATE.engine.conf = float(body["conf"])
-                    if "text_font" in body and body["text_font"]:
-                        STATE.default_font = body["text_font"]
+                    if "text_font" in body:
+                        STATE.default_font = body["text_font"] or core.default_font_path()
                     STATE.save_config()
-                self._send_json({"ok": True, "config": STATE.config})
+                    response = {"ok": True, "config": dict(STATE.config), "render_version": STATE.render_version}
+                self._send_json(response)
                 return
 
             if path == "/api/roles":
@@ -1127,15 +1195,14 @@ class StudioHandler(BaseHTTPRequestHandler):
                 if not isinstance(new_roles, list):
                     raise ValueError("roles 必须是数组")
                 with STATE.lock:
-                    if STATE.roles != new_roles:
-                        STATE._exported_indices.clear()
-                    STATE.roles = new_roles
+                    STATE.set_roles(new_roles)
+                    version = STATE.render_version
                     # 同步更新审核台条目里的 role_name
                     rmap = {r["id"]: r["name"] for r in new_roles}
                     for it in STATE.script_items:
                         if it.get("role_id") in rmap:
                             it["role_name"] = rmap[it["role_id"]]
-                self._send_json({"ok": True, "roles": STATE.roles})
+                self._send_json({"ok": True, "roles": new_roles, "render_version": version})
                 return
 
             # -------------------- 打码相关 --------------------
@@ -1374,13 +1441,15 @@ class StudioHandler(BaseHTTPRequestHandler):
                     STATE.script_filename = filename
                     STATE.script_raw = raw_text
                     STATE.script_items = parsed_res["items"]
-                    STATE.roles = parsed_res["roles"]
+                    STATE.set_roles(parsed_res["roles"])
+                    version = STATE.render_version
                     STATE.script_offset = 0
                 self._send_json({
                     "ok": True,
                     "filename": filename,
                     "shots_count": parsed_res["shots_count"],
-                    "roles": STATE.roles,
+                    "render_version": version,
+                    "roles": parsed_res["roles"],
                     "items": STATE.script_items,
                     "offset": STATE.script_offset,
                 })
@@ -1549,11 +1618,13 @@ class StudioHandler(BaseHTTPRequestHandler):
                 out_dir.mkdir(parents=True, exist_ok=True)
                 with STATE.export_lock:
                     counter = int(STATE.config.get("name_counter", 1))
-                    saved_path = STATE.export_one(idx, out_dir, counter, epoch=body.get("epoch"))
+                    saved_path, exported, version = STATE.export_one(
+                        idx, out_dir, counter, epoch=body.get("epoch"))
                     with STATE.lock:
                         STATE.config["name_counter"] = counter + 1
                         STATE.save_config()
-                self._send_json({"ok": True, "saved_path": str(saved_path), "next_counter": counter + 1})
+                self._send_json({"ok": True, "saved_path": str(saved_path), "next_counter": counter + 1,
+                                 "exported": exported, "render_version": version})
                 return
 
             if path == "/api/export/batch":
@@ -1563,8 +1634,6 @@ class StudioHandler(BaseHTTPRequestHandler):
                 req_indices = body.get("indices")
                 only_modified = bool(body.get("only_modified", False))
                 auto_renumber = bool(body.get("auto_renumber", STATE.config.get("auto_renumber", True)))
-                do_upscale = bool(body.get("upscale_enabled", STATE.config.get("upscale_enabled", False)))
-                up_model = str(body.get("upscale_model") or STATE.config.get("upscale_model") or "").strip() or None
                 out_dir = Path(out_dir_str)
                 out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1572,6 +1641,10 @@ class StudioHandler(BaseHTTPRequestHandler):
                     if not STATE.files:
                         raise ValueError("当前没有加载图片")
                     epoch = body.get("epoch", STATE.file_epoch)
+                    STATE._check_epoch(epoch)
+                    render_version = STATE.render_version
+                    do_upscale = bool(body.get("upscale_enabled", STATE.config.get("upscale_enabled", False)))
+                    up_model = str(body.get("upscale_model") or STATE.config.get("upscale_model") or "").strip() or None
                     filenames = [f.name for f in STATE.files]
                     n_files = len(filenames)
                     if isinstance(req_indices, list):
@@ -1622,6 +1695,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                                 upscale=do_upscale,
                                 upscale_model=up_model,
                                 epoch=epoch,
+                                expected_render=render_version,
                             )
                             cur_counter += 1
                         with STATE.lock:
@@ -1647,32 +1721,37 @@ class StudioHandler(BaseHTTPRequestHandler):
 
             if path == "/api/dataset/config":
                 with STATE.lock:
+                    old_target = (STATE.resolved_dataset_dir(), STATE.resolved_contributor_id(),
+                                  STATE.config["contributor_mode"])
                     was_enabled = bool(STATE.config.get("dataset_enabled", False))
+                    # 先校验整组配置，失败时不留下部分修改的目录或身份。
+                    mode = str(body.get("contributor_mode", STATE.config["contributor_mode"]) or "auto")
+                    if mode not in ("owner", "custom", "auto"):
+                        raise ValueError("无效的贡献者模式")
+                    if "contributor_id" in body and mode == "custom":
+                        STATE.config["contributor_id"] = dataset_store.validate_contributor_id(
+                            body["contributor_id"], allow_empty=True
+                        )
+                    STATE.config["contributor_mode"] = mode
                     if "dataset_enabled" in body:
                         STATE.config["dataset_enabled"] = bool(body["dataset_enabled"])
                     if "dataset_dir" in body:
                         STATE.config["dataset_dir"] = str(body["dataset_dir"] or "").strip()
                     if "dataset_show_mask_overlay" in body:
                         STATE.config["dataset_show_mask_overlay"] = bool(body["dataset_show_mask_overlay"])
-                    if "contributor_mode" in body:
-                        mode = str(body["contributor_mode"] or "auto")
-                        if mode not in ("owner", "custom", "auto"):
-                            raise ValueError("无效的贡献者模式")
-                        STATE.config["contributor_mode"] = mode
-
                     now_enabled = bool(STATE.config.get("dataset_enabled", False))
-                    mode = str(STATE.config.get("contributor_mode", "auto"))
-
-                    if "contributor_id" in body and mode == "custom":
-                        STATE.config["contributor_id"] = dataset_store.validate_contributor_id(
-                            body["contributor_id"], allow_empty=True
-                        )
 
                     # 仅在启用且选择自动匿名 ID、且尚未生成时，按规范生成并持久化 hw<8hex>
                     if now_enabled and mode == "auto":
                         cur_cid = str(STATE.config.get("contributor_id", "") or "").strip()
                         if not cur_cid or not cur_cid.startswith("hw"):
                             STATE.config["contributor_id"] = dataset_store.generate_auto_contributor_id()
+
+                    new_target = (STATE.resolved_dataset_dir(), STATE.resolved_contributor_id(), mode)
+                    if new_target != old_target:
+                        STATE.dataset_version += 1
+                        STATE._dataset_status.clear()
+                        STATE._dataset_error.clear()
 
                     # 中途开启留存：对当前已有打码修改但无选区记录的图片标记为「选区不可用」，绝不猜成负样本
                     if now_enabled and not was_enabled:
@@ -1683,6 +1762,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     STATE.save_config()
                     ds_dir = STATE.resolved_dataset_dir()
                     summary_ds = {
+                        "version": STATE.dataset_version,
                         "enabled": now_enabled,
                         "dir": str(ds_dir),
                         "contributor_mode": mode,
@@ -1695,6 +1775,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path == "/api/dataset/capture_one":
                 idx = int(body["idx"])
                 epoch = body.get("epoch")
+                dataset_version = body.get("dataset_version")
                 save_output = bool(body.get("save_output", False))
                 overwrite_mask = bool(body.get("overwrite_mask", False))
 
@@ -1707,21 +1788,27 @@ class StudioHandler(BaseHTTPRequestHandler):
                     with STATE.export_lock:
                         with STATE.lock:
                             out_snap = STATE.snapshot(idx, epoch)
-                            ds_snap = STATE.dataset_snapshot(idx, epoch)
+                            ds_snap = STATE.dataset_snapshot(idx, epoch, dataset_version)
                             counter = int(STATE.config.get("name_counter", 1))
                         # 先执行成品保存，失败时中止组合动作不留存
-                        saved_path = STATE.export_one_from_snapshot(idx, out_snap, out_dir, counter)
+                        saved_path, exported, _ = STATE.export_one_from_snapshot(idx, out_snap, out_dir, counter)
                         with STATE.lock:
                             STATE.config["name_counter"] = counter + 1
                             STATE.save_config()
                     # 成品已保存；样本留存独立执行，失败不回滚成品
                     cap = STATE.capture_dataset_from_snapshot(idx, ds_snap, overwrite_mask=overwrite_mask)
-                    ds_dir = STATE.resolved_dataset_dir()
+                    with STATE.lock:
+                        ds_dir = STATE.resolved_dataset_dir()
+                        version = STATE.render_version
+                        exported = (exported and out_snap.epoch == STATE.file_epoch
+                                    and version == out_snap.render_version and idx in STATE._exported_indices)
                     self._send_json({
                         "ok": True,
+                        "exported": exported,
+                        "render_version": version,
                         "saved_path": str(saved_path),
                         "next_counter": counter + 1,
-                        "capture": cap,
+                        "capture": cap, "dataset_version": ds_snap.dataset_version,
                         "dataset_status": STATE._dataset_status.get(idx, ""),
                         "mask_invalid": idx in STATE._mask_invalid,
                         "stats": dataset_store.get_dataset_stats(ds_dir),
@@ -1729,12 +1816,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                     return
 
                 # 仅留存模式：不导出成品，不占用编号
-                ds_snap = STATE.dataset_snapshot(idx, epoch)
+                ds_snap = STATE.dataset_snapshot(idx, epoch, dataset_version)
                 cap = STATE.capture_dataset_from_snapshot(idx, ds_snap, overwrite_mask=overwrite_mask)
                 ds_dir = STATE.resolved_dataset_dir()
                 self._send_json({
                     "ok": bool(cap.get("ok")),
-                    "capture": cap,
+                    "capture": cap, "dataset_version": ds_snap.dataset_version,
                     "dataset_status": STATE._dataset_status.get(idx, ""),
                     "mask_invalid": idx in STATE._mask_invalid,
                     "stats": dataset_store.get_dataset_stats(ds_dir),
@@ -1751,6 +1838,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                         raise ValueError("当前没有加载图片")
                     epoch = body.get("epoch", STATE.file_epoch)
                     STATE._check_epoch(epoch)
+                    dataset_version = body.get("dataset_version", STATE.dataset_version)
+                    if dataset_version != STATE.dataset_version:
+                        raise StaleState("留存目录或身份已改变，请重新确认")
                     filenames = [f.name for f in STATE.files]
                     n_files = len(filenames)
                     if isinstance(req_indices, list):
@@ -1779,7 +1869,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                                 total=total,
                                 message=f"正在校验并留存第 {step}/{total} 张 ({filenames[img_idx]})...",
                             )
-                            ds_snap = STATE.dataset_snapshot(img_idx, epoch)
+                            ds_snap = STATE.dataset_snapshot(img_idx, epoch, dataset_version)
                             if not ds_snap.mask_valid:
                                 skipped_invalid += 1
                                 STATE.capture_dataset_from_snapshot(img_idx, ds_snap, overwrite_mask=overwrite_mask)
@@ -1862,6 +1952,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
 
             self.send_error(404)
+        except StaleState as exc:
+            self._send_json({"error": str(exc)}, status=409)
         except Exception as exc:
             self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=500)
 

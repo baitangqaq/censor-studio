@@ -88,11 +88,24 @@
   let maskBitmapId = 0;
   let savingSingle = false;
   let capturingDataset = false;
+  let changingOrder = false;
+
+  function canvasBusy() {
+    return app.isDrawing || app.boxDragMode !== null || app.isPanning;
+  }
+
+  function observeRenderVersion(version) {
+    if (version == null || version <= app.renderVersion) return;
+    app.renderVersion = version;
+    for (const image of app.images) image.exported = false;
+    $("imageList").querySelectorAll(".badge-saved").forEach(el => el.remove());
+  }
+
 
   function apiPost(url, body = {}) {
     const payload = JSON.stringify({ ...body, epoch: body.epoch ?? app.epoch });
     if (!url.startsWith("/api/censor/") && !url.startsWith("/api/boxes/") &&
-        url !== "/api/config" && url !== "/api/roles") return postJson(url, payload);
+        url !== "/api/config" && url !== "/api/dataset/config" && url !== "/api/roles") return postJson(url, payload);
     const job = editTail.then(() => postJson(url, payload));
     pendingEdits.add(job);
     const done = () => pendingEdits.delete(job);
@@ -108,6 +121,7 @@
     });
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+    observeRenderVersion(data.render_version);
     return data;
   }
 
@@ -247,6 +261,11 @@
   function applyGlobalState(state, preserveSelection = false) {
     const folderChanged = (state.folder || "") !== app.folder || (state.images || []).length !== app.images.length;
     app.epoch = state.epoch;
+    if (state.render_version < app.renderVersion) {
+      for (const image of state.images) image.exported = false;
+    } else {
+      app.renderVersion = state.render_version;
+    }
     app.folder = state.folder || "";
     app.images = state.images || [];
     app.roles = state.roles || [];
@@ -463,40 +482,40 @@
     }
   }
 
-  async function applyReorder(newOrder) {
-    if (!app.images.length) return;
-    if (!await flushEdits()) return;
+  // 排序和手动调序共用一个入口。先固定索引所属版本，再等待在途编辑。
+  async function applyReorder(newOrder, sortMode = null) {
+    const select = $("sortSelect");
+    if (changingOrder || canvasBusy()) {
+      select.value = app.config.sort_mode || "name";
+      return;
+    }
+    const epoch = app.epoch;
+    changingOrder = true;
+    select.disabled = true;
+    let next = -1;
     try {
-      const oldCur = app.curIdx;
-      const oldSelected = new Set(app.exportSelected);
-      const res = await apiPost("/api/reorder", { order: newOrder });
-      const map = res.mapping || {};
-      const remap = (i) => (map[String(i)] !== undefined ? Number(map[String(i)]) : i);
-
-      // 同步重映射勾选集合、当前图索引与跨图撤销栈
-      const nextSel = new Set();
-      oldSelected.forEach((oi) => nextSel.add(remap(oi)));
-      app.exportSelected = nextSel;
-
-      app.globalHistory.forEach((op) => {
-        if (op.imgIdx !== undefined) op.imgIdx = remap(op.imgIdx);
-      });
-
-      const nextCur = oldCur >= 0 ? remap(oldCur) : -1;
+      if (!await flushEdits() || epoch !== app.epoch) return;
+      const res = sortMode === null
+        ? await apiPost("/api/reorder", { order: newOrder, epoch })
+        : await apiPost("/api/sort", { sort_mode: sortMode, epoch });
+      if (epoch !== app.epoch) return;
+      const remap = i => res.mapping?.[i] ?? i;
+      app.exportSelected = new Set([...app.exportSelected].map(remap));
+      for (const op of app.globalHistory) op.imgIdx = remap(op.imgIdx);
+      next = app.curIdx >= 0 ? remap(app.curIdx) : (res.images.length ? 0 : -1);
+      ++selectionId;
       app.listEpoch += 1;
+      app.curIdx = next;
       applyGlobalState(res, true);
-      if (nextCur >= 0 && nextCur < app.images.length) {
-        app.curIdx = nextCur;
-        $("posLabel").textContent = `${nextCur + 1} / ${app.images.length}`;
-        document.querySelectorAll(".img-item").forEach((el) => {
-          el.classList.toggle("active", Number(el.dataset.idx) === nextCur);
-        });
-        updateUndoButtonTooltip();
-      }
-      toast("已调整图片剧情顺序", "success", 1300);
+      if (sortMode === null) toast("已调整图片剧情顺序", "success", 1300);
     } catch (e) {
       toast(`调序失败: ${e.message}`, "error");
+    } finally {
+      select.value = app.config.sort_mode || "name";
+      changingOrder = false;
+      select.disabled = false;
     }
+    if (next >= 0) await selectImage(next, sortMode === null);
   }
 
   function moveImageByStep(idx, delta) {
@@ -659,8 +678,9 @@
   }
 
   async function selectImage(idx, keepZoom = false) {
-    if (idx < 0 || idx >= app.images.length) return;
-    if (!await flushEdits()) return;
+    if (idx < 0 || idx >= app.images.length || changingOrder || canvasBusy()) return;
+    const epoch = app.epoch;
+    if (!await flushEdits() || changingOrder || canvasBusy() || epoch !== app.epoch) return;
     const request = ++selectionId;
 
     app.curIdx = idx;
@@ -689,8 +709,10 @@
       app.images[idx].version = meta.version;
       app.images[idx].box_count = app.boxes.length;
       if (meta.mask_invalid !== undefined) app.images[idx].mask_invalid = Boolean(meta.mask_invalid);
-      if (meta.dataset_status !== undefined) app.images[idx].dataset_status = meta.dataset_status || "";
-      if (meta.dataset_error !== undefined) app.images[idx].dataset_error = meta.dataset_error || "";
+      if (meta.dataset_version === app.datasetInfo.version) {
+        app.images[idx].dataset_status = meta.dataset_status || "";
+        app.images[idx].dataset_error = meta.dataset_error || "";
+      }
 
       await loadCurrentImageBitmap(meta.version, "work");
       if (request !== selectionId) return;
@@ -1179,7 +1201,7 @@
     });
 
     viewport.addEventListener("mousedown", (e) => {
-      if (!app.curImgEl) return;
+      if (!app.curImgEl || changingOrder || canvasBusy()) return;
       const rect = viewport.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -1420,7 +1442,7 @@
   function applyEditStatus(idx, res) {
     const patch = { version: res.version, censored: res.censored, exported: false };
     if (res.mask_invalid !== undefined) patch.mask_invalid = Boolean(res.mask_invalid);
-    if (res.dataset_status !== undefined) patch.dataset_status = res.dataset_status || "";
+    if (res.dataset_version === app.datasetInfo.version) patch.dataset_status = res.dataset_status || "";
     Object.assign(app.images[idx], patch);
   }
 
@@ -2319,15 +2341,15 @@
 
   async function saveSingleImage(goNext = false) {
     if (app.curIdx < 0 || savingSingle) return;
-    if (app.isDrawing || app.boxDragMode) {
-      toast("请先完成当前笔画或拖动，再保存", "warn");
+    if (canvasBusy() || changingOrder) {
+      toast("请先完成当前画布操作或调序，再保存", "warn");
       return;
     }
     const idx = app.curIdx;
     const epoch = app.epoch;
     savingSingle = true;
     try {
-      if (!await flushEdits() || epoch !== app.epoch) return;
+      if (!await flushEdits() || epoch !== app.epoch || canvasBusy() || changingOrder) return;
       if (!app.config.output_dir) {
         toast("请先在右侧「导出」设置输出文件夹", "warn");
         switchRightTab("export");
@@ -2335,17 +2357,20 @@
       }
       const image = app.images[idx];
       const version = image.version;
+      const renderVersion = app.renderVersion;
       const boxes = JSON.stringify(app.boxes);
       const res = await apiPost("/api/export/single", { idx, epoch });
       if (image !== app.images[idx]) return;
       app.config.name_counter = res.next_counter;
       $("nameCounterInput").value = res.next_counter;
-      const current = image.version === version && !pendingEdits.size &&
+      const current = res.exported && res.render_version === renderVersion &&
+        app.renderVersion === renderVersion && image.version === version && !pendingEdits.size &&
         (idx !== app.curIdx || boxes === JSON.stringify(app.boxes));
       image.exported = current;
       updateImageListItemMeta(idx);
       updateNamePreview();
-      toast(`已保存：${res.saved_path.split(/[\\/]/).pop()}`, "success", 2000);
+      if (current) toast(`已保存：${res.saved_path.split(/[\\/]/).pop()}`, "success", 2000);
+      else toast("已写出文件，编辑或样式已变化，请重新保存当前版本", "warn");
       if (goNext && current && idx === app.curIdx && idx < app.images.length - 1) {
         selectImage(app.curIdx + 1);
       }
@@ -2361,6 +2386,8 @@
       toast("还没有打开图包", "warn");
       return;
     }
+    if (canvasBusy() || changingOrder) return;
+    const epoch = app.epoch;
     // 严格按左侧当前顺序取出已勾选的图片索引
     const selectedIndices = app.images.map((im) => im.idx).filter((idx) => app.exportSelected.has(idx));
     if (!selectedIndices.length) {
@@ -2382,7 +2409,7 @@
       const start = await apiPost("/api/export/batch", {
         output_dir: app.config.output_dir,
         indices: selectedIndices,
-        epoch: app.epoch,
+        epoch,
         auto_renumber: autoRenumber,
         upscale_enabled: doUpscale,
         upscale_model: upModel,
@@ -2449,8 +2476,8 @@
       toast("训练数据集留存未开启，请在「导出」页打开开关", "warn");
       return;
     }
-    if (app.isDrawing || app.boxDragMode) {
-      toast("请先完成当前笔画或拖动，再执行留存", "warn");
+    if (canvasBusy() || changingOrder) {
+      toast("请先完成画布操作或调序，再执行留存", "warn");
       return;
     }
     const idx = app.curIdx;
@@ -2458,7 +2485,7 @@
     if (saveOutput) savingSingle = true;
     capturingDataset = true;
     try {
-      if (!await flushEdits() || epoch !== app.epoch) return;
+      if (!await flushEdits() || epoch !== app.epoch || canvasBusy() || changingOrder) return;
       if (saveOutput && !app.config.output_dir) {
         toast("请先在右侧「导出」设置输出文件夹", "warn");
         switchRightTab("export");
@@ -2466,8 +2493,10 @@
       }
       const image = app.images[idx];
       const version = image.version;
+      const renderVersion = app.renderVersion;
       const boxes = JSON.stringify(app.boxes);
       const res = await apiPost("/api/dataset/capture_one", {
+        dataset_version: app.datasetInfo.version,
         idx,
         epoch,
         save_output: saveOutput,
@@ -2475,6 +2504,22 @@
       });
       if (image !== app.images[idx]) return;
 
+      const current = (!saveOutput || (res.exported && res.render_version === renderVersion &&
+        app.renderVersion === renderVersion)) && image.version === version && !pendingEdits.size &&
+        (idx !== app.curIdx || boxes === JSON.stringify(app.boxes));
+
+      if (saveOutput && res.saved_path) {
+        app.config.name_counter = res.next_counter;
+        $("nameCounterInput").value = res.next_counter;
+        image.exported = current;
+        if (!current) toast("成品已写出，但编辑或样式已变化，请重存当前版本", "warn");
+        updateNamePreview();
+      }
+      if (res.dataset_version !== app.datasetInfo.version) {
+        updateImageListItemMeta(idx);
+        toast("留存目标已改变，原请求只针对先前的目录和身份，请核对后再操作", "warn");
+        return;
+      }
       if (res.stats) {
         app.datasetInfo = { ...(app.datasetInfo || {}), stats: res.stats };
         updateDatasetMetaDisplay();
@@ -2486,15 +2531,6 @@
       if (!cap.ok && cap.message) image.dataset_error = cap.message;
       else image.dataset_error = "";
 
-      const current = image.version === version && !pendingEdits.size &&
-        (idx !== app.curIdx || boxes === JSON.stringify(app.boxes));
-
-      if (saveOutput && res.saved_path) {
-        app.config.name_counter = res.next_counter;
-        $("nameCounterInput").value = res.next_counter;
-        image.exported = current;
-        updateNamePreview();
-      }
       updateImageListItemMeta(idx);
 
       const fname = res.saved_path ? res.saved_path.split(/[\\/]/).pop() : "";
@@ -2510,6 +2546,10 @@
         return;
       }
 
+      if (cap.needs_overwrite_confirm && (!current || idx !== app.curIdx)) {
+        toast("图片或编辑状态已改变，请返回原图重新确认选区", "warn");
+        return;
+      }
       if (cap.needs_overwrite_confirm) {
         const prefix = saveOutput ? `成品已保存（${fname}）。\n\n` : "";
         const ok = window.confirm(
@@ -2549,6 +2589,8 @@
       toast("请先在「导出」页开启训练数据集手动留存", "warn");
       return;
     }
+    if (canvasBusy() || changingOrder) return;
+    const epoch = app.epoch;
     const selectedIndices = app.images.map((im) => im.idx).filter((idx) => app.exportSelected.has(idx));
     if (!selectedIndices.length) {
       toast("请先在左侧列表勾选至少一张要留存的图片！", "warn", 3000);
@@ -2560,8 +2602,9 @@
     }
     try {
       const start = await apiPost("/api/dataset/capture_batch", {
+        dataset_version: app.datasetInfo.version,
         indices: selectedIndices,
-        epoch: app.epoch,
+        epoch,
       });
       const task = await pollTask(start.task_id, `📦 正在按套批量留存 ${selectedIndices.length} 张样本...`);
       const st = await apiGet("/api/state");
@@ -2753,6 +2796,7 @@
 
     // 打开图包
     const openFolderFlow = async () => {
+      if (canvasBusy() || changingOrder) return;
       try {
         const pick = await apiPost("/api/pick_folder", { title: "选择图包文件夹" });
         if (!pick.path) return;
@@ -2800,25 +2844,7 @@
     });
 
     // 排序
-    $("sortSelect").addEventListener("change", async (e) => {
-      try {
-        if (!await flushEdits()) return;
-        const oldCur = app.curIdx;
-        const oldSel = new Set(app.exportSelected);
-        const st = await apiPost("/api/sort", { sort_mode: e.target.value });
-        const map = st.mapping || {};
-        const remap = (i) => (map[String(i)] !== undefined ? Number(map[String(i)]) : i);
-        const nextSel = new Set();
-        oldSel.forEach((oi) => nextSel.add(remap(oi)));
-        app.exportSelected = nextSel;
-        app.globalHistory.forEach((op) => { if (op.imgIdx !== undefined) op.imgIdx = remap(op.imgIdx); });
-        app.listEpoch += 1;
-        applyGlobalState(st, true);
-        if (st.images.length) selectImage(oldCur >= 0 ? remap(oldCur) : 0);
-      } catch (err) {
-        toast(`排序失败: ${err.message}`, "error");
-      }
-    });
+    $("sortSelect").addEventListener("change", e => applyReorder(null, e.target.value));
 
     // 工具栏按钮
     document.querySelectorAll("#toolGroup .tool-btn").forEach((b) => {
@@ -3153,6 +3179,7 @@
       }
     });
     $("btnLoadProject").addEventListener("click", async () => {
+      if (canvasBusy() || changingOrder) return;
       try {
         if (!await flushEdits()) return;
         const res = await apiPost("/api/project/load", {});
