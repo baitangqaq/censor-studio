@@ -105,7 +105,7 @@
   function apiPost(url, body = {}) {
     const payload = JSON.stringify({ ...body, epoch: body.epoch ?? app.epoch });
     if (!url.startsWith("/api/censor/") && !url.startsWith("/api/boxes/") &&
-        url !== "/api/config" && url !== "/api/roles") return postJson(url, payload);
+        url !== "/api/config" && url !== "/api/dataset/config" && url !== "/api/roles") return postJson(url, payload);
     const job = editTail.then(() => postJson(url, payload));
     pendingEdits.add(job);
     const done = () => pendingEdits.delete(job);
@@ -709,8 +709,10 @@
       app.images[idx].version = meta.version;
       app.images[idx].box_count = app.boxes.length;
       if (meta.mask_invalid !== undefined) app.images[idx].mask_invalid = Boolean(meta.mask_invalid);
-      if (meta.dataset_status !== undefined) app.images[idx].dataset_status = meta.dataset_status || "";
-      if (meta.dataset_error !== undefined) app.images[idx].dataset_error = meta.dataset_error || "";
+      if (meta.dataset_version === app.datasetInfo.version) {
+        app.images[idx].dataset_status = meta.dataset_status || "";
+        app.images[idx].dataset_error = meta.dataset_error || "";
+      }
 
       await loadCurrentImageBitmap(meta.version, "work");
       if (request !== selectionId) return;
@@ -1440,7 +1442,7 @@
   function applyEditStatus(idx, res) {
     const patch = { version: res.version, censored: res.censored, exported: false };
     if (res.mask_invalid !== undefined) patch.mask_invalid = Boolean(res.mask_invalid);
-    if (res.dataset_status !== undefined) patch.dataset_status = res.dataset_status || "";
+    if (res.dataset_version === app.datasetInfo.version) patch.dataset_status = res.dataset_status || "";
     Object.assign(app.images[idx], patch);
   }
 
@@ -2494,23 +2496,13 @@
       const renderVersion = app.renderVersion;
       const boxes = JSON.stringify(app.boxes);
       const res = await apiPost("/api/dataset/capture_one", {
+        dataset_version: app.datasetInfo.version,
         idx,
         epoch,
         save_output: saveOutput,
         overwrite_mask: overwriteMask,
       });
       if (image !== app.images[idx]) return;
-
-      if (res.stats) {
-        app.datasetInfo = { ...(app.datasetInfo || {}), stats: res.stats };
-        updateDatasetMetaDisplay();
-      }
-      if (res.dataset_status !== undefined) image.dataset_status = res.dataset_status || "";
-      if (res.mask_invalid !== undefined) image.mask_invalid = Boolean(res.mask_invalid);
-
-      const cap = res.capture || {};
-      if (!cap.ok && cap.message) image.dataset_error = cap.message;
-      else image.dataset_error = "";
 
       const current = (!saveOutput || (res.exported && res.render_version === renderVersion &&
         app.renderVersion === renderVersion)) && image.version === version && !pendingEdits.size &&
@@ -2523,6 +2515,22 @@
         if (!current) toast("成品已写出，但编辑或样式已变化，请重存当前版本", "warn");
         updateNamePreview();
       }
+      if (res.dataset_version !== app.datasetInfo.version) {
+        updateImageListItemMeta(idx);
+        toast("留存目标已改变，原请求只针对先前的目录和身份，请核对后再操作", "warn");
+        return;
+      }
+      if (res.stats) {
+        app.datasetInfo = { ...(app.datasetInfo || {}), stats: res.stats };
+        updateDatasetMetaDisplay();
+      }
+      if (res.dataset_status !== undefined) image.dataset_status = res.dataset_status || "";
+      if (res.mask_invalid !== undefined) image.mask_invalid = Boolean(res.mask_invalid);
+
+      const cap = res.capture || {};
+      if (!cap.ok && cap.message) image.dataset_error = cap.message;
+      else image.dataset_error = "";
+
       updateImageListItemMeta(idx);
 
       const fname = res.saved_path ? res.saved_path.split(/[\\/]/).pop() : "";
@@ -2594,6 +2602,7 @@
     }
     try {
       const start = await apiPost("/api/dataset/capture_batch", {
+        dataset_version: app.datasetInfo.version,
         indices: selectedIndices,
         epoch,
       });

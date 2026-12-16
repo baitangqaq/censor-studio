@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -25,6 +26,7 @@ from typing import Any, Sequence
 
 import cv2
 import numpy as np
+from PIL import Image
 
 import brush_censor
 import censor_core as core
@@ -220,11 +222,40 @@ def _append_record(records_path: Path, record: dict[str, Any]) -> None:
         f.write(line)
 
 
+def _storage_mask(raw: bytes, displayed: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """保持原文件不变，把画布选区逆变换回文件中实际存储的像素坐标。"""
+    with Image.open(io.BytesIO(raw)) as source:
+        orientation = source.getexif().get(274, 1)
+    if orientation == 1:
+        return mask
+
+    # 变换 2、3、4、5、7 自逆，6 和 8 互逆。宽高不能区分镜像、180 度或方图。
+    inverse = {
+        2: lambda a: np.flip(a, 1),
+        3: lambda a: np.flip(a, (0, 1)),
+        4: lambda a: np.flip(a, 0),
+        5: lambda a: a.swapaxes(0, 1),
+        6: lambda a: np.rot90(a, 1),
+        7: lambda a: np.flip(a.swapaxes(0, 1), (0, 1)),
+        8: lambda a: np.rot90(a, -1),
+    }.get(orientation)
+    if inverse is None:
+        raise ValueError("EXIF 方向无效，无法确定选区坐标")
+    stored = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+    if np.array_equal(inverse(displayed), stored):
+        return np.ascontiguousarray(inverse(mask))
+    if np.array_equal(displayed, stored):
+        # 某些格式的解码器本身没有应用方向标记。
+        return mask
+    raise ValueError("无法核对原图方向，已取消留存")
+
+
 def capture_sample(
     *,
     dataset_dir: str | Path,
     source_path: str | Path,
     expected_shape: tuple[int, int],
+    expected_sha256: str,
     mask: np.ndarray,
     contributor_id: str = "",
     overwrite_mask: bool = False,
@@ -233,7 +264,7 @@ def capture_sample(
 
     返回 dict:
       - ok: bool
-      - needs_overwrite_confirm: bool (擦除了已留存选区或尝试用负样本覆盖正样本，需用户显式确认)
+      - needs_overwrite_confirm: bool (仅非空选区删减可请求显式确认)
       - sample_id, is_positive, is_extra_mask, deduplicated, message
     """
     cid = validate_contributor_id(contributor_id, allow_empty=True)
@@ -254,6 +285,8 @@ def capture_sample(
 
     # 逐字节读取最初源文件，禁止从工作图/成品/画布重编码
     raw_bytes = src.read_bytes()
+    if hashlib.sha256(raw_bytes).hexdigest() != expected_sha256:
+        raise ValueError("源文件内容已改变，请恢复编辑时的原图，或重新打开图包并标注")
     decoded = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
     if decoded is None:
         raise ValueError(f"源文件无法解码: {src.name}")
@@ -262,6 +295,8 @@ def capture_sample(
             f"源文件尺寸 ({decoded.shape[1]}x{decoded.shape[0]}) 与编辑时 ({exp_w}x{exp_h}) 不一致，可能已被外部替换或旋转"
         )
 
+    mask = _storage_mask(raw_bytes, decoded, mask)
+    exp_h, exp_w = mask.shape
     sample_id = compute_sample_id(raw_bytes, cid)
     batch_group = compute_batch_group(src.parent, cid)
     is_positive = bool(np.any(mask > 0))
@@ -273,28 +308,37 @@ def capture_sample(
     images_dir.mkdir(parents=True, exist_ok=True)
     masks_dir.mkdir(parents=True, exist_ok=True)
 
+    existing_imgs = [p for p in images_dir.glob(f"{sample_id}.*") if p.suffix.lower() in DATASET_IMAGE_EXTS]
+    if existing_imgs and existing_imgs[0].read_bytes() != raw_bytes:
+        raise ValueError("数据集中同编号原图内容不一致，已停止写入")
+
     # 先检查已有蒙版冲突（在写入任何新文件之前校验）
     existing_merged, existing_mask_paths = _load_existing_merged_mask(masks_dir, sample_id)
+    if not is_positive and existing_merged is None and records_path.exists():
+        # 即使蒙版文件意外丢失，也不能把记录中的正样本补成全黑图。
+        for line in records_path.read_text(encoding="utf-8-sig").splitlines():
+            if line.strip():
+                record = json.loads(line)
+                if record.get("sample_id") == sample_id and record.get("is_positive"):
+                    raise ValueError("正样本蒙版缺失，请先恢复原有选区")
     if existing_merged is not None:
         if existing_merged.shape != (exp_h, exp_w):
             raise ValueError("已有样本蒙版尺寸与当前原图不符")
         existing_is_pos = bool(np.any(existing_merged > 0))
 
-        # 保护规则：已有正样本严禁被负样本自动覆盖
+        # 覆盖确认只允许非空选区修正，任何入口都不能把正样本降级为空。
         if existing_is_pos and not is_positive:
-            if not overwrite_mask:
-                return {
-                    "ok": False,
-                    "needs_overwrite_confirm": True,
-                    "sample_id": sample_id,
-                    "is_positive": False,
-                    "message": "该原图已留存过正样本选区，不能用空选区（负样本）悄悄覆盖。如需明确清空修正，请确认覆盖。",
-                }
+            return {
+                "ok": False, "needs_overwrite_confirm": False,
+                "sample_id": sample_id, "is_positive": False,
+                "message": "已有正样本，禁止用全黑选区覆盖。原图和已有选区保持不变。",
+            }
 
         # 去重：选区与已留存并集完全一致
         if np.array_equal(existing_merged, mask):
-            existing_imgs = [p for p in images_dir.glob(f"{sample_id}.*") if p.suffix.lower() in DATASET_IMAGE_EXTS]
-            img_rel_dup = f"images/{existing_imgs[0].name}" if existing_imgs else f"images/{sample_id}{ext}"
+            if not existing_imgs:
+                raise ValueError("已留存样本缺少原图，请先恢复原文件")
+            img_rel_dup = f"images/{existing_imgs[0].name}"
             return {
                 "ok": True,
                 "needs_overwrite_confirm": False,
@@ -321,8 +365,6 @@ def capture_sample(
     # 1. 原图只创建一次，绝不覆盖
     img_rel = f"images/{sample_id}{ext}"
     img_dest = root / img_rel
-    # 也检查是否存在同 sample_id 不同扩展名的原图
-    existing_imgs = [p for p in images_dir.glob(f"{sample_id}.*") if p.suffix.lower() in DATASET_IMAGE_EXTS]
     if existing_imgs:
         img_dest = existing_imgs[0]
         img_rel = f"images/{img_dest.name}"
@@ -405,7 +447,7 @@ def get_dataset_stats(dataset_dir: str | Path) -> dict[str, Any]:
         if not sid:
             continue
         is_pos = bool(obj.get("is_positive"))
-        by_sid[sid] = by_sid.get(sid, False) or is_pos
+        by_sid[sid] = is_pos  # 旧版本允许清空正样本，按最后一次实际写入统计
     pos = sum(1 for v in by_sid.values() if v)
     neg = len(by_sid) - pos
     return {"exists": True, "samples": len(by_sid), "positives": pos, "negatives": neg, "records": rec_cnt}
@@ -480,7 +522,9 @@ def validate_and_package(
                 raise ValueError(f"原图格式不合规: {img_src.name}")
 
             img_bytes = img_src.read_bytes()
-            img_dec = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            # 文件像素与蒙版必须直接对应，不能用 EXIF 自动旋转后的尺寸验收。
+            img_dec = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8),
+                                   cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
             if img_dec is None:
                 raise ValueError(f"原图文件损坏无法读取: {img_rel}")
             ih, iw = img_dec.shape[:2]
@@ -512,6 +556,8 @@ def validate_and_package(
                 generated_blacks += 1
 
             final_pos = bool(np.any(merged_mask > 0))
+            if not final_pos and latest.get("is_positive"):
+                raise ValueError(f"正样本 {sid} 的蒙版为空，请核对原始记录")
             if final_pos:
                 positives += 1
             else:

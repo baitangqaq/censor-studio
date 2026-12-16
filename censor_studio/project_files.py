@@ -11,8 +11,6 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-import censor_core as core
-
 
 def atomic_write(path: Path, data: bytes) -> None:
     tmp = path.with_name(f".{uuid.uuid4().hex}.tmp")
@@ -71,6 +69,7 @@ def save(state, path: Path) -> None:
             "folder": state.folder,
             "files": [p.name for p in state.files],
             "work_layers": layers,
+            "source_sha256": state.source_hashes,
             "mask_layers": mask_layers,
             "mask_invalid": sorted(state._mask_invalid),
             "sort_mode": state.config.get("sort_mode", "name"),
@@ -97,6 +96,7 @@ def load(state, path: Path) -> bool:
     offset = int(project.get("script_offset", 0))
     saved = {}
     saved_masks = {}
+    source_hashes = {}
     invalid_masks: set[int] = set()
     names = None
 
@@ -104,6 +104,11 @@ def load(state, path: Path) -> bool:
         names = project["files"]
         if not names or len(names) != len(set(names)):
             raise ValueError("工程图片清单为空或重复")
+        for key, digest in project.get("source_sha256", {}).items():
+            idx = int(key)
+            if not 0 <= idx < len(names) or not re.fullmatch("[a-f0-9]{64}", digest):
+                raise ValueError("工程原图摘要无效")
+            source_hashes[idx] = digest
         if any(not 0 <= idx < len(names) for idx in boxes):
             raise ValueError("工程字框索引无效")
         assets = path.with_name(path.name + ".assets")
@@ -111,7 +116,15 @@ def load(state, path: Path) -> bool:
 
         def _orig_hw(i: int) -> tuple[int, int]:
             if i not in orig_shapes:
-                orig_shapes[i] = core.read_image_bgr(folder / names[i]).shape[:2]
+                src = folder / names[i]
+                data = src.read_bytes()
+                actual = hashlib.sha256(data).hexdigest()
+                if source_hashes.setdefault(i, actual) != actual:
+                    raise ValueError(f"工程原图内容已改变：{names[i]}，请先恢复原图")
+                orig = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+                if orig is None:
+                    raise ValueError(f"无法解码工程原图：{names[i]}")
+                orig_shapes[i] = orig.shape[:2]
             return orig_shapes[i]
 
         # 切换会话之前校验所有引用，不能用未打码的原图替代缺失的图层。
@@ -158,6 +171,7 @@ def load(state, path: Path) -> bool:
 
     with state.lock:
         state.open_folder(str(folder), mode, names=names)
+        state.source_hashes.update(source_hashes)
         state._work_disk.update(saved)
         state._mask_disk.update(saved_masks)
         state._mask_invalid.update(invalid_masks)
