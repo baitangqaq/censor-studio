@@ -33,6 +33,11 @@ censor_studio/models/upscalers/*.ckpt
 
 # 旧版废弃文件与系统垃圾
 censor_studio/app.py
+android_app/.gradle/
+android_app/build/
+android_app/app/build/
+android_app/local.properties
+*.apk
 .DS_Store
 Thumbs.db
 desktop.ini
