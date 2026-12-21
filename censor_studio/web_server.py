@@ -257,7 +257,11 @@ class StudioState:
         self.default_font = self.config.get("text_font") or core.default_font_path()
         self.fonts: list[dict[str, Any]] = []
         self._fonts_loaded = False
-        self.roles: list[dict[str, Any]] = script_parser.build_default_roles(["角色A", "角色B"], default_font=self.default_font)
+        self.roles: list[dict[str, Any]] = script_parser.build_default_roles(
+            ["角色A", "角色B"],
+            default_font=self.default_font,
+            default_size=int(self.config.get("text_size", 36)),
+        )
         self.text_boxes: dict[int, list[dict[str, Any]]] = {}  # image_idx -> [box_dict, ...]
 
         # 批量嵌字审核台数据
@@ -1205,6 +1209,49 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "roles": new_roles, "render_version": version})
                 return
 
+            if path == "/api/text/global_size":
+                size = max(12, min(200, int(body.get("size", 36))))
+                cur_idx = body.get("cur_idx")
+                with STATE.lock:
+                    STATE._check_epoch(body.get("epoch"))
+                    STATE.config["text_size"] = size
+                    STATE.save_config()
+                    updated_roles = copy.deepcopy(STATE.roles)
+                    for r in updated_roles:
+                        r["size"] = size
+                    STATE.roles = updated_roles
+                    rmap = STATE.roles_map()
+                    # 同步更新整套图包已有字框：清除单框旧字号覆盖，并按中心点平滑重算边框尺寸
+                    for img_idx, blist in STATE.text_boxes.items():
+                        if not blist:
+                            continue
+                        dims = STATE.dims.get(img_idx)
+                        if dims is None and 0 <= img_idx < len(STATE.files):
+                            orig = STATE.get_orig(img_idx)
+                            dims = (orig.shape[1], orig.shape[0])
+                        if dims is None:
+                            continue
+                        iw, ih = dims
+                        for b in blist:
+                            b["size"] = None
+                            role = rmap.get(b.get("role_id", ""), {})
+                            is_nar = bool(role.get("is_narration") or b.get("kind") == "narration")
+                            if b.get("box") and len(b["box"]) >= 4:
+                                b["box"] = smart_layout.resize_box_for_font(
+                                    b["box"], str(b.get("text", "")), size, iw, ih, is_narration=is_nar
+                                )
+                    STATE.invalidate_render()
+                    version = STATE.render_version
+                    cur_boxes = copy.deepcopy(STATE.text_boxes.get(int(cur_idx), [])) if cur_idx is not None and int(cur_idx) >= 0 else None
+                self._send_json({
+                    "ok": True,
+                    "size": size,
+                    "roles": updated_roles,
+                    "boxes": cur_boxes,
+                    "render_version": version,
+                })
+                return
+
             # -------------------- 打码相关 --------------------
 
             if path == "/api/censor/brush":
@@ -1436,7 +1483,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                     raw_text = str(body.get("content", ""))
                     filename = str(body.get("filename", "已粘贴文档.txt"))
 
-                parsed_res = script_parser.parse_script_local(raw_text, default_font=STATE.default_font)
+                parsed_res = script_parser.parse_script_local(
+                    raw_text,
+                    default_font=STATE.default_font,
+                    default_size=int(STATE.config.get("text_size", 36)),
+                )
                 with STATE.lock:
                     STATE.script_filename = filename
                     STATE.script_raw = raw_text

@@ -105,7 +105,8 @@
   function apiPost(url, body = {}) {
     const payload = JSON.stringify({ ...body, epoch: body.epoch ?? app.epoch });
     if (!url.startsWith("/api/censor/") && !url.startsWith("/api/boxes/") &&
-        url !== "/api/config" && url !== "/api/dataset/config" && url !== "/api/roles") return postJson(url, payload);
+        url !== "/api/config" && url !== "/api/dataset/config" && url !== "/api/roles" &&
+        url !== "/api/text/global_size") return postJson(url, payload);
     const job = editTail.then(() => postJson(url, payload));
     pendingEdits.add(job);
     const done = () => pendingEdits.delete(job);
@@ -387,6 +388,11 @@
     $("apiKeyInput").value = c.llm_api_key || "";
     $("apiModelInput").value = c.llm_model || "deepseek-chat";
     $("polishStrengthSelect").value = c.llm_polish_strength || "light";
+
+    // 全局统一字号
+    const gSize = Number(c.text_size || app.roles[0]?.size || 36);
+    if ($("globalFontSizeSlider")) $("globalFontSizeSlider").value = Math.min(160, Math.max(14, gSize));
+    if ($("globalFontSizeInput")) $("globalFontSizeInput").value = gSize;
 
     // 训练数据集手动留存控件
     syncDatasetControls();
@@ -925,6 +931,55 @@
     return `rgba(${r},${g},${b},${alpha})`;
   }
 
+  function estimateBoxDimsForFont(text, fontSize, isNarration = false) {
+    const imgW = Math.max(200, app.imgW || 800);
+    const imgH = Math.max(200, app.imgH || 1000);
+    const clean = String(text || "台词").trim() || "台词";
+    let effChars = 0;
+    for (const ch of Array.from(clean)) effChars += ch.charCodeAt(0) < 128 ? 0.55 : 1.0;
+    effChars = Math.max(2.0, effChars);
+
+    if (isNarration) {
+      const targetW = Math.round(effChars * fontSize * 1.15 + fontSize * 1.8);
+      const bw = Math.max(Math.round(imgW * 0.18), Math.min(Math.round(imgW * 0.88), targetW));
+      const cpl = Math.max(4.0, (bw - fontSize * 1.2) / Math.max(12.0, fontSize));
+      const nLines = Math.max(1, Math.ceil(effChars / cpl));
+      const bh = Math.max(Math.round(fontSize * 1.8), Math.min(Math.round(imgH * 0.45), Math.round(nLines * fontSize * 1.38 + fontSize * 0.9)));
+      return [bw, bh];
+    }
+
+    let idealCpl = 14.5;
+    if (effChars <= 8) idealCpl = Math.max(5.0, effChars + 0.5);
+    else if (effChars <= 22) idealCpl = 10.5;
+    else if (effChars <= 40) idealCpl = 12.5;
+
+    const rawW = Math.round(idealCpl * fontSize * 1.08 + fontSize * 0.9);
+    const bw = Math.max(Math.round(imgW * 0.18), Math.min(Math.round(imgW * 0.88), rawW));
+    const actualCpl = Math.max(2.5, (bw - fontSize * 0.6) / Math.max(12.0, fontSize * 1.02));
+    let totalLines = 0;
+    for (const ln of clean.split("\n")) {
+      let lc = 0;
+      for (const ch of Array.from(ln)) lc += ch.charCodeAt(0) < 128 ? 0.55 : 1.0;
+      totalLines += Math.max(1, Math.ceil(Math.max(1.0, lc) / actualCpl));
+    }
+    const bh = Math.max(Math.round(fontSize * 1.8), Math.min(Math.round(imgH * 0.82), Math.round(totalLines * fontSize * 1.32 + fontSize * 0.85)));
+    return [bw, bh];
+  }
+
+  function resizeBoxRectForSize(b, fontSize) {
+    if (!b || !b.box || b.box.length < 4 || !app.imgW || !app.imgH) return;
+    const role = roleById(b.role_id) || {};
+    const isNar = Boolean(role.is_narration || b.kind === "narration");
+    const cx = (b.box[0] + b.box[2]) * 0.5;
+    const cy = (b.box[1] + b.box[3]) * 0.5;
+    const [rawW, rawH] = estimateBoxDimsForFont(b.text, fontSize, isNar);
+    const bw = Math.min(Math.max(32, app.imgW - 16), rawW);
+    const bh = Math.min(Math.max(24, app.imgH - 16), rawH);
+    const x1 = Math.round(Math.max(8, Math.min(app.imgW - 8 - bw, cx - bw * 0.5)));
+    const y1 = Math.round(Math.max(8, Math.min(app.imgH - 8 - bh, cy - bh * 0.5)));
+    b.box = [x1, y1, x1 + bw, y1 + bh];
+  }
+
   function drawCanvasTextBox(b, isSelected) {
     const [x1, y1, x2, y2] = b.box;
     const [sx1, sy1] = imageToScreen(x1, y1);
@@ -937,13 +992,18 @@
     const text = String(b.text || "").trim();
 
     ctx.save();
-    // 计算自适应字号（按屏幕像素）
+    // 严格尊重用户设定的字号：仅在字号大到超出整张图片时才自动缩小，绝不被旧字框高度压回原字号
+    const imgScreenW = Math.max(40, (app.imgW || 800) * app.zoom);
+    const imgScreenH = Math.max(40, (app.imgH || 1000) * app.zoom);
+    const maxCanvasW = Math.max(32, imgScreenW - 16 * app.zoom);
+    const maxCanvasH = Math.max(32, imgScreenH - 16 * app.zoom);
+
     let fontSizePx = Math.max(8, st.size * app.zoom);
     const minFontPx = Math.max(7, 10 * app.zoom);
     let padX = st.bgEnabled ? Math.max(5, fontSizePx / 3) : Math.max(3, fontSizePx / 6);
     let padY = st.bgEnabled ? Math.max(4, fontSizePx / 4) : Math.max(2, fontSizePx / 6);
     let lines = [""];
-    let lineH = fontSizePx * 1.22;
+    let lineH = fontSizePx * 1.24;
     let totalH = lineH;
     let widest = 0;
 
@@ -951,23 +1011,36 @@
       ctx.font = `600 ${fontSizePx}px ${st.cssFont}`;
       padX = st.bgEnabled ? Math.max(5, fontSizePx / 3) : Math.max(3, fontSizePx / 6);
       padY = st.bgEnabled ? Math.max(4, fontSizePx / 4) : Math.max(2, fontSizePx / 6);
-      const availW = Math.max(10, bw - padX * 2);
+      const effBw = Math.min(maxCanvasW, Math.max(bw, fontSizePx * 4.5 + padX * 2));
+      const availW = Math.max(10, effBw - padX * 2);
       lines = wrapCanvasLines(text, availW);
       lineH = fontSizePx * 1.24;
       totalH = lines.length * lineH;
       widest = Math.max(...lines.map((ln) => ctx.measureText(ln).width), 0);
-      if ((totalH <= bh - padY * 2 && widest <= availW) || fontSizePx <= minFontPx) break;
+      if ((totalH <= maxCanvasH - padY * 2 && widest <= maxCanvasW - padX * 2) || fontSizePx <= minFontPx) break;
       fontSizePx = Math.max(minFontPx, fontSizePx - Math.max(1, 2 * app.zoom));
     }
 
+    const cx = (sx1 + sx2) * 0.5;
+    const cy = (sy1 + sy2) * 0.5;
+    const drawW = Math.max(bw, Math.min(maxCanvasW, widest + padX * 2));
+    const drawH = Math.max(bh, Math.min(maxCanvasH, totalH + padY * 2));
+    const minImgX = app.panX + 8 * app.zoom;
+    const maxImgX = app.panX + imgScreenW - 8 * app.zoom - drawW;
+    const minImgY = app.panY + 8 * app.zoom;
+    const maxImgY = app.panY + imgScreenH - 8 * app.zoom - drawH;
+    const dx1 = Math.max(minImgX, Math.min(Math.max(minImgX, maxImgX), cx - drawW * 0.5));
+    const dy1 = Math.max(minImgY, Math.min(Math.max(minImgY, maxImgY), cy - drawH * 0.5));
+    const dx2 = dx1 + drawW;
+
     // 可选半透明圆角底条（背景/时间）
     if (st.bgEnabled && text) {
-      const bgH = Math.min(bh, totalH + padY * 2);
-      const bgW = Math.min(bw, widest + padX * 2);
-      const by1 = sy1 + (bh - bgH) / 2;
-      let bx1 = sx1 + (bw - bgW) / 2;
-      if (st.align === "left") bx1 = sx1;
-      else if (st.align === "right") bx1 = sx2 - bgW;
+      const bgH = Math.min(drawH, totalH + padY * 2);
+      const bgW = Math.min(drawW, widest + padX * 2);
+      const by1 = dy1 + (drawH - bgH) / 2;
+      let bx1 = dx1 + (drawW - bgW) / 2;
+      if (st.align === "left") bx1 = dx1;
+      else if (st.align === "right") bx1 = dx2 - bgW;
       drawRoundedRect(bx1, by1, bgW, bgH, Math.max(4, Math.min(14, bgH / 4)));
       ctx.fillStyle = hexToRgbaStr(st.bgColor, st.bgOpacity);
       ctx.fill();
@@ -976,12 +1049,12 @@
     // 绘制文字
     ctx.textBaseline = "top";
     ctx.lineJoin = "round";
-    const startY = sy1 + (bh - totalH) / 2 + (lineH - fontSizePx) * 0.25;
+    const startY = dy1 + (drawH - totalH) / 2 + (lineH - fontSizePx) * 0.25;
     lines.forEach((ln, idx) => {
       const lw = ctx.measureText(ln).width;
-      let tx = sx1 + (bw - lw) / 2;
-      if (st.align === "left") tx = sx1 + padX;
-      else if (st.align === "right") tx = sx2 - padX - lw;
+      let tx = dx1 + (drawW - lw) / 2;
+      if (st.align === "left") tx = dx1 + padX;
+      else if (st.align === "right") tx = dx2 - padX - lw;
       const ty = startY + idx * lineH;
       if (st.stroke) {
         ctx.lineWidth = Math.max(1.5, fontSizePx / 6);
@@ -1560,7 +1633,6 @@
         <div class="role-controls">
           <label class="role-ctrl-item">字色 <input type="color" class="rc-color" value="${role.color || "#FF3B7F"}" /></label>
           <label class="role-ctrl-item">描边 <input type="checkbox" class="rc-stroke" ${role.stroke !== false ? "checked" : ""} /> <input type="color" class="rc-scolor" value="${role.stroke_color || "#FFFFFF"}" /></label>
-          <label class="role-ctrl-item">字号 <input type="number" class="rc-size" min="12" max="160" value="${role.size || 36}" style="width:58px;padding:2px 4px;" /></label>
           <label class="role-ctrl-item"><input type="checkbox" class="rc-bg" ${role.bg_enabled ? "checked" : ""} /> 背景底条</label>
         </div>
         <div class="role-font-row">
@@ -1593,10 +1665,6 @@
       });
       card.querySelector(".rc-scolor").addEventListener("input", (e) => {
         role.stroke_color = e.target.value;
-        syncRoles();
-      });
-      card.querySelector(".rc-size").addEventListener("change", (e) => {
-        role.size = Math.max(12, Math.min(180, Number(e.target.value) || 36));
         syncRoles();
       });
       card.querySelector(".rc-bg").addEventListener("change", (e) => {
@@ -1658,7 +1726,7 @@
       stroke: true,
       stroke_color: "#FFFFFF",
       font: app.defaultFont || "",
-      size: 36,
+      size: Number(app.config.text_size || 36),
       align: "center",
       bg_enabled: false,
       bg_color: "#0F172A",
@@ -2956,6 +3024,47 @@
       saveConfigPatch({ conf: v });
     });
 
+    // 全局统一字号（一次性同步全角色 + 全套已有字框）
+    let globalSizeTimer = null;
+    const applyGlobalFontSize = (rawVal, immediateCommit = false) => {
+      const sz = Math.max(12, Math.min(200, Math.round(Number(rawVal) || 36)));
+      app.config.text_size = sz;
+      if ($("globalFontSizeSlider")) $("globalFontSizeSlider").value = Math.min(160, Math.max(14, sz));
+      if ($("globalFontSizeInput")) $("globalFontSizeInput").value = sz;
+      app.roles.forEach((r) => { r.size = sz; });
+      app.boxes.forEach((b) => {
+        b.size = null;
+        resizeBoxRectForSize(b, sz);
+      });
+      renderSelectedBoxPanel();
+      renderCanvas();
+
+      clearTimeout(globalSizeTimer);
+      const commit = async () => {
+        try {
+          const res = await apiPost("/api/text/global_size", { size: sz, cur_idx: app.curIdx });
+          if (res && Array.isArray(res.roles)) app.roles = res.roles;
+          if (res && Array.isArray(res.boxes) && app.curIdx >= 0) {
+            app.boxes = res.boxes;
+            renderSelectedBoxPanel();
+            renderCanvas();
+          }
+        } catch (err) {
+          toast(`全局字号同步失败: ${err.message}`, "error");
+        }
+      };
+      if (immediateCommit) commit();
+      else globalSizeTimer = setTimeout(commit, 160);
+    };
+
+    $("globalFontSizeSlider")?.addEventListener("input", (e) => applyGlobalFontSize(e.target.value, false));
+    $("globalFontSizeSlider")?.addEventListener("change", (e) => applyGlobalFontSize(e.target.value, true));
+    $("globalFontSizeInput")?.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      if (v >= 12 && v <= 200) applyGlobalFontSize(v, false);
+    });
+    $("globalFontSizeInput")?.addEventListener("change", (e) => applyGlobalFontSize(e.target.value, true));
+
     // 嵌字与角色面板控件
     $("btnAddRole").addEventListener("click", addNewRole);
     $("btnAddRoleScript").addEventListener("click", addNewRole);
@@ -2990,13 +3099,17 @@
       renderCanvas();
       scheduleBoxesSave();
     });
-    $("boxSizeInput").addEventListener("change", (e) => {
+    const onBoxSizeChange = (e) => {
       const b = app.boxes[app.selectedBoxIdx];
       if (!b) return;
-      b.size = e.target.value ? Number(e.target.value) : null;
+      const v = e.target.value ? Math.max(10, Math.min(200, Number(e.target.value))) : null;
+      b.size = v;
+      resizeBoxRectForSize(b, v || Number(app.config.text_size || 36));
       renderCanvas();
       scheduleBoxesSave();
-    });
+    };
+    $("boxSizeInput").addEventListener("input", onBoxSizeChange);
+    $("boxSizeInput").addEventListener("change", onBoxSizeChange);
     $("boxAlignSelect").addEventListener("change", (e) => {
       const b = app.boxes[app.selectedBoxIdx];
       if (!b) return;

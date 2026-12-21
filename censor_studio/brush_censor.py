@@ -255,6 +255,7 @@ def draw_text_box_enhanced(
 
     x1, y1, x2, y2 = b
     bw, bh = x2 - x1, y2 - y1
+    img_h, img_w = img_bgr.shape[:2]
 
     rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
     pil = Image.fromarray(rgb).convert("RGBA")
@@ -263,6 +264,10 @@ def draw_text_box_enhanced(
 
     size = max(10, int(size))
     shrunk = False
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    max_canvas_w = max(32, img_w - 16)
+    max_canvas_h = max(32, img_h - 16)
     pad_x = max(8, size // 3) if bg_enabled else max(4, size // 6)
     pad_y = max(6, size // 4) if bg_enabled else max(2, size // 6)
 
@@ -273,7 +278,9 @@ def draw_text_box_enhanced(
         pad_x = max(8, size // 3) if bg_enabled else max(4, size // 6)
         pad_y = max(6, size // 4) if bg_enabled else max(2, size // 6)
 
-        avail_w = max(16, bw - pad_x * 2)
+        # 尊重用户设定的字号：若字框偏窄，允许自动放宽换行宽；仅当超出整张图尺寸时才缩放字号
+        eff_bw = min(max_canvas_w, max(bw, int(size * 4.5) + pad_x * 2))
+        avail_w = max(16, eff_bw - pad_x * 2)
         lines = core._wrap_tokens(odraw, text, font, emoji_font, emoji_px, avail_w)
         asc, desc = font.getmetrics()
         if emoji_font is not None:
@@ -282,38 +289,44 @@ def draw_text_box_enhanced(
         line_h = max(asc + desc, emoji_px)
         total_h = int(line_h * line_spacing * (len(lines) - 1)) + line_h
         widest = max((core._tokens_width(odraw, ln, font, emoji_font, emoji_px) for ln in lines), default=0)
-        if (total_h <= bh - pad_y * 2 and widest <= avail_w) or size <= 10:
+        if (total_h <= max_canvas_h - pad_y * 2 and widest <= max_canvas_w - pad_x * 2) or size <= 10:
             break
         size -= 2
         shrunk = True
 
+    # 按中心点定位并钳制在画面内，确保大字号不会裁出画布外
+    draw_w = max(bw, min(max_canvas_w, int(widest) + pad_x * 2))
+    draw_h = max(bh, min(max_canvas_h, total_h + pad_y * 2))
+    dx1 = int(round(max(8.0, min(img_w - 8.0 - draw_w, cx - draw_w / 2.0))))
+    dy1 = int(round(max(8.0, min(img_h - 8.0 - draw_h, cy - draw_h / 2.0))))
+    dx2 = dx1 + draw_w
+
     if bg_enabled:
         bg_rgba = _parse_hex_rgba(bg_color, int(255 * max(0.0, min(1.0, bg_opacity))))
-        # 紧贴文字实际高度的圆角胶囊底板，更精致
-        bg_h = min(bh, total_h + pad_y * 2)
-        bg_w = min(bw, int(widest) + pad_x * 2)
-        by1 = y1 + (bh - bg_h) // 2
+        bg_h = min(draw_h, total_h + pad_y * 2)
+        bg_w = min(draw_w, int(widest) + pad_x * 2)
+        by1 = dy1 + (draw_h - bg_h) // 2
         by2 = by1 + bg_h
         if align == "left":
-            bx1 = x1
+            bx1 = dx1
         elif align == "right":
-            bx1 = x2 - bg_w
+            bx1 = dx2 - bg_w
         else:
-            bx1 = x1 + (bw - bg_w) // 2
+            bx1 = dx1 + (draw_w - bg_w) // 2
         bx2 = bx1 + bg_w
         radius = max(6, min(18, bg_h // 4))
         odraw.rounded_rectangle([bx1, by1, bx2, by2], radius=radius, fill=bg_rgba)
 
     stroke_w = max(1, int(round(size / 11.0 * stroke_width_ratio))) if stroke else 0
-    y = y1 + (bh - total_h) // 2
+    y = dy1 + (draw_h - total_h) // 2
     for ln in lines:
         w_ln = core._tokens_width(odraw, ln, font, emoji_font, emoji_px)
         if align == "left":
-            tx = x1 + pad_x
+            tx = dx1 + pad_x
         elif align == "right":
-            tx = x2 - pad_x - w_ln
+            tx = dx2 - pad_x - w_ln
         else:
-            tx = x1 + (bw - w_ln) / 2
+            tx = dx1 + (draw_w - w_ln) / 2
         for kind, val in ln:
             if kind == "emoji" and have_apple:
                 em = core._emoji_image(val, emoji_px)

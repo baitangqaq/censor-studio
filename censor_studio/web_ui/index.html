@@ -244,6 +244,22 @@
       <div class="rtab-body" id="rtabText">
         <div class="card">
           <div class="card-title-row">
+            <span class="card-title">🔤 全局统一字号（全角色 · 全套联动）</span>
+            <div class="inline-flex">
+              <input type="number" id="globalFontSizeInput" min="12" max="200" step="2" value="36" style="width:64px;padding:3px 6px;" />
+              <span class="muted">px</span>
+            </div>
+          </div>
+          <div class="slider-row">
+            <input type="range" id="globalFontSizeSlider" min="14" max="160" step="2" value="36" />
+          </div>
+          <div class="muted" style="font-size:11.5px;line-height:1.45;">
+            拖动或输入即可一次性统一调整所有角色与整套图包的字号，字框会自动随字号缩放不压字。
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title-row">
             <span class="card-title">角色样式与配色（改色全套联动）</span>
             <button class="btn btn-xs" id="btnAddRole">+ 角色</button>
           </div>

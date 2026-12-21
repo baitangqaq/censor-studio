@@ -906,20 +906,32 @@ window.CSEngine = (() => {
 
     if (isNarration) {
       const targetW = Math.round(eff * fontSize * 1.15 + fontSize * 1.8);
-      const bw = Math.max(Math.round(imgW * 0.22), Math.min(Math.round(imgW * 0.60), targetW));
+      const bw = Math.max(Math.round(imgW * 0.20), Math.min(Math.round(imgW * 0.88), targetW));
       const cpl = Math.max(4, (bw - fontSize * 1.2) / Math.max(12, fontSize));
       const nLines = Math.max(1, Math.ceil(eff / cpl));
       const bh = Math.round(nLines * fontSize * 1.38 + fontSize * 0.9);
-      return [bw, Math.max(Math.round(fontSize * 1.8), Math.min(Math.round(imgH * 0.20), bh))];
+      return [bw, Math.max(Math.round(fontSize * 1.8), Math.min(Math.round(imgH * 0.45), bh))];
     }
 
     const idealCpl = eff <= 8 ? Math.max(5, eff + 0.5) : eff <= 22 ? 10 : 12.5;
     const rawW = Math.round(idealCpl * fontSize * 1.08 + fontSize * 0.9);
-    const bw = Math.max(Math.round(imgW * 0.22), Math.min(Math.round(imgW * 0.48), rawW));
-    const cpl = Math.max(4, (bw - fontSize * 0.6) / Math.max(12, fontSize * 1.02));
+    const bw = Math.max(Math.round(imgW * 0.20), Math.min(Math.round(imgW * 0.88), rawW));
+    const cpl = Math.max(2.5, (bw - fontSize * 0.6) / Math.max(12, fontSize * 1.02));
     const nLines = Math.max(1, Math.ceil(eff / cpl));
     const bh = Math.round(nLines * fontSize * 1.34 + fontSize * 0.85);
-    return [bw, Math.max(Math.round(fontSize * 1.9), Math.min(Math.round(imgH * 0.36), bh))];
+    return [bw, Math.max(Math.round(fontSize * 1.8), Math.min(Math.round(imgH * 0.82), bh))];
+  }
+
+  function resizeBoxForFont(box, text, fontSize, imgW, imgH, isNarration = false) {
+    if (!box || box.length < 4 || !imgW || !imgH) return box;
+    const cx = (box[0] + box[2]) * 0.5;
+    const cy = (box[1] + box[3]) * 0.5;
+    const [rawW, rawH] = estimateBoxSize(imgW, imgH, text || "台词", Math.max(12, Math.round(fontSize || 36)), isNarration);
+    const bw = Math.min(Math.max(32, imgW - 16), rawW);
+    const bh = Math.min(Math.max(24, imgH - 16), rawH);
+    const x1 = Math.round(Math.max(8, Math.min(imgW - 8 - bw, cx - bw * 0.5)));
+    const y1 = Math.round(Math.max(8, Math.min(imgH - 8 - bh, cy - bh * 0.5)));
+    return [x1, y1, x1 + bw, y1 + bh];
   }
 
   function findBestRect(cost, sw, sh, bwS, bhS, prefX, prefY, prefWeight, isNarration) {
@@ -1215,7 +1227,7 @@ window.CSEngine = (() => {
     };
   }
 
-  function drawTextBoxOnCtx(ctx, b, rolesMap, scale = 1, ox = 0, oy = 0, drawSelection = false, showOutline = false) {
+  function drawTextBoxOnCtx(ctx, b, rolesMap, scale = 1, ox = 0, oy = 0, drawSelection = false, showOutline = false, imgW = 0, imgH = 0) {
     const [x1, y1, x2, y2] = b.box;
     const sx1 = x1 * scale + ox;
     const sy1 = y1 * scale + oy;
@@ -1230,6 +1242,11 @@ window.CSEngine = (() => {
     const fontFamily = `"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif`;
 
     ctx.save();
+    const refImgW = imgW > 0 ? imgW * scale : Math.max(bw * 2.5, (ctx.canvas?.width || 800));
+    const refImgH = imgH > 0 ? imgH * scale : Math.max(bh * 3.0, (ctx.canvas?.height || 1000));
+    const maxCanvasW = Math.max(32, refImgW - 16 * scale);
+    const maxCanvasH = Math.max(32, refImgH - 16 * scale);
+
     let fontSize = Math.max(8, st.size * scale);
     const minFont = Math.max(7, 10 * scale);
     let padX = 4, padY = 4, lines = [""], lineH = fontSize * 1.24, totalH = lineH, widest = 0;
@@ -1238,22 +1255,35 @@ window.CSEngine = (() => {
       ctx.font = `700 ${fontSize}px ${fontFamily}`;
       padX = st.bgEnabled ? Math.max(5, fontSize / 3) : Math.max(3, fontSize / 6);
       padY = st.bgEnabled ? Math.max(4, fontSize / 4) : Math.max(2, fontSize / 6);
-      const availW = Math.max(10, bw - padX * 2);
+      const effBw = Math.min(maxCanvasW, Math.max(bw, fontSize * 4.5 + padX * 2));
+      const availW = Math.max(10, effBw - padX * 2);
       lines = wrapLines(ctx, text, availW);
       lineH = fontSize * 1.24;
       totalH = lines.length * lineH;
       widest = Math.max(...lines.map((ln) => ctx.measureText(ln).width), 0);
-      if ((totalH <= bh - padY * 2 && widest <= availW) || fontSize <= minFont) break;
+      if ((totalH <= maxCanvasH - padY * 2 && widest <= maxCanvasW - padX * 2) || fontSize <= minFont) break;
       fontSize = Math.max(minFont, fontSize - Math.max(1, 2 * scale));
     }
 
+    const cx = (sx1 + sx2) * 0.5;
+    const cy = (sy1 + sy2) * 0.5;
+    const drawW = Math.max(bw, Math.min(maxCanvasW, widest + padX * 2));
+    const drawH = Math.max(bh, Math.min(maxCanvasH, totalH + padY * 2));
+    const minX = ox + 8 * scale;
+    const maxX = ox + refImgW - 8 * scale - drawW;
+    const minY = oy + 8 * scale;
+    const maxY = oy + refImgH - 8 * scale - drawH;
+    const dx1 = Math.max(minX, Math.min(Math.max(minX, maxX), cx - drawW * 0.5));
+    const dy1 = Math.max(minY, Math.min(Math.max(minY, maxY), cy - drawH * 0.5));
+    const dx2 = dx1 + drawW;
+
     if (st.bgEnabled && text) {
-      const bgH = Math.min(bh, totalH + padY * 2);
-      const bgW = Math.min(bw, widest + padX * 2);
-      const by1 = sy1 + (bh - bgH) / 2;
-      let bx1 = sx1 + (bw - bgW) / 2;
-      if (st.align === "left") bx1 = sx1;
-      else if (st.align === "right") bx1 = sx2 - bgW;
+      const bgH = Math.min(drawH, totalH + padY * 2);
+      const bgW = Math.min(drawW, widest + padX * 2);
+      const by1 = dy1 + (drawH - bgH) / 2;
+      let bx1 = dx1 + (drawW - bgW) / 2;
+      if (st.align === "left") bx1 = dx1;
+      else if (st.align === "right") bx1 = dx2 - bgW;
       drawRoundedRect(ctx, bx1, by1, bgW, bgH, Math.max(4, Math.min(16, bgH / 4)));
       ctx.fillStyle = hexToRgba(st.bgColor, st.bgOpacity);
       ctx.fill();
@@ -1261,12 +1291,12 @@ window.CSEngine = (() => {
 
     ctx.textBaseline = "top";
     ctx.lineJoin = "round";
-    const startY = sy1 + (bh - totalH) / 2 + (lineH - fontSize) * 0.22;
+    const startY = dy1 + (drawH - totalH) / 2 + (lineH - fontSize) * 0.22;
     lines.forEach((ln, idx) => {
       const lw = ctx.measureText(ln).width;
-      let tx = sx1 + (bw - lw) / 2;
-      if (st.align === "left") tx = sx1 + padX;
-      else if (st.align === "right") tx = sx2 - padX - lw;
+      let tx = dx1 + (drawW - lw) / 2;
+      if (st.align === "left") tx = dx1 + padX;
+      else if (st.align === "right") tx = dx2 - padX - lw;
       const ty = startY + idx * lineH;
       if (st.stroke) {
         ctx.lineWidth = Math.max(1.8, fontSize / 5.5);
@@ -1320,7 +1350,7 @@ window.CSEngine = (() => {
     octx.drawImage(workCanvas, 0, 0);
     for (const b of boxes || []) {
       if (b.enabled === false || !String(b.text || "").trim()) continue;
-      drawTextBoxOnCtx(octx, b, rolesMap, 1, 0, 0, false, false);
+      drawTextBoxOnCtx(octx, b, rolesMap, 1, 0, 0, false, false, out.width, out.height);
     }
     if (wmImg && wmCfg && wmCfg.enabled) {
       const targetW = Math.max(16, Math.round(out.width * (Number(wmCfg.scale || 15) / 100)));
@@ -1431,6 +1461,7 @@ window.CSEngine = (() => {
     buildDefaultRoles,
     parseScriptLocal,
     autoPlaceIncremental,
+    resizeBoxForFont,
     applyBrushStrokeOnCanvas,
     resolveBoxStyle,
     drawTextBoxOnCtx,

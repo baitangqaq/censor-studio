@@ -29,6 +29,7 @@
       brushRadius: 34,
       strength: 5,
       solidColor: "#000000",
+      globalFontSize: 36,
       apiBase: "https://api.deepseek.com/v1",
       apiKey: "",
       apiModel: "deepseek-chat",
@@ -412,7 +413,7 @@
       const showOutline = state.tool === "select";
       boxes.forEach((b, i) => {
         if (b.enabled === false) return;
-        E.drawTextBoxOnCtx(ctx, b, rmap, state.zoom, state.panX, state.panY, i === state.selectedBoxIdx, showOutline);
+        E.drawTextBoxOnCtx(ctx, b, rmap, state.zoom, state.panX, state.panY, i === state.selectedBoxIdx, showOutline, state.imgW, state.imgH);
       });
     }
   }
@@ -966,7 +967,6 @@
           <label class="m-chk">字色 <input type="color" class="mr-col" value="${role.color}" /></label>
           <label class="m-chk"><input type="checkbox" class="mr-str" ${role.stroke !== false ? "checked" : ""} /> 描边 <input type="color" class="mr-scol" value="${role.stroke_color || "#FFFFFF"}" /></label>
           <label class="m-chk"><input type="checkbox" class="mr-bg" ${role.bg_enabled ? "checked" : ""} /> 底条</label>
-          <label class="m-chk">字号 <input type="number" class="mr-sz" value="${role.size || 36}" min="14" max="140" style="width:56px;padding:4px;" /></label>
         </div>
       `;
       row.querySelector(".mr-name").addEventListener("input", (e) => { role.name = e.target.value; renderCanvas(); refreshPoolAndTicker(); });
@@ -974,7 +974,6 @@
       row.querySelector(".mr-str").addEventListener("change", (e) => { role.stroke = e.target.checked; renderCanvas(); });
       row.querySelector(".mr-scol").addEventListener("input", (e) => { role.stroke_color = e.target.value; renderCanvas(); });
       row.querySelector(".mr-bg").addEventListener("change", (e) => { role.bg_enabled = e.target.checked; renderCanvas(); });
-      row.querySelector(".mr-sz").addEventListener("change", (e) => { role.size = Number(e.target.value) || 36; renderCanvas(); });
       row.querySelector(".mr-ins").addEventListener("click", () => {
         closeSheet("sheetSettings");
         if (state.curIdx < 0 || !state.origCanvas) { toast("请先选图", "warn"); return; }
@@ -1195,6 +1194,8 @@
     state.scriptFilename = filename || "已导入文档";
     state.scriptItems = res.items || [];
     state.roles = res.roles || state.roles;
+    const gSz = Number(state.cfg.globalFontSize || 36);
+    state.roles.forEach((r) => { r.size = gSz; });
     renderRolesDrawer();
     refreshPoolAndTicker();
     openSheet("sheetPool");
@@ -1340,6 +1341,7 @@
       pushBoxUndo("改字号");
       const cur = E.resolveBoxStyle(b, rolesMap()).size;
       b.size = Math.max(12, cur - 4);
+      b.box = E.resizeBoxForFont(b.box, b.text, b.size, state.imgW, state.imgH, b.kind === "narration");
       renderCanvas();
     });
     $("mBoxSizeUp").addEventListener("click", () => {
@@ -1347,7 +1349,8 @@
       if (!b) return;
       pushBoxUndo("改字号");
       const cur = E.resolveBoxStyle(b, rolesMap()).size;
-      b.size = Math.min(160, cur + 4);
+      b.size = Math.min(200, cur + 4);
+      b.box = E.resizeBoxForFont(b.box, b.text, b.size, state.imgW, state.imgH, b.kind === "narration");
       renderCanvas();
     });
     $("mBoxRelayout").addEventListener("click", () => {
@@ -1447,6 +1450,35 @@
     });
 
     // 设置页控件
+    const applyMobileGlobalFontSize = (rawVal) => {
+      const sz = Math.max(12, Math.min(200, Math.round(Number(rawVal) || 36)));
+      state.cfg.globalFontSize = sz;
+      if ($("mGlobalSizeSlider")) $("mGlobalSizeSlider").value = Math.min(160, Math.max(14, sz));
+      if ($("mGlobalSizeInput")) $("mGlobalSizeInput").value = sz;
+      if ($("mGlobalSizeVal")) $("mGlobalSizeVal").textContent = `${sz} px`;
+      state.roles.forEach((r) => { r.size = sz; });
+      const rmap = rolesMap();
+      state.images.forEach((im, idx) => {
+        const iw = idx === state.curIdx ? state.imgW : 0;
+        const ih = idx === state.curIdx ? state.imgH : 0;
+        (im.boxes || []).forEach((b) => {
+          b.size = null;
+          if (iw && ih && b.box) {
+            const role = rmap.get(b.role_id) || {};
+            b.box = E.resizeBoxForFont(b.box, b.text, sz, iw, ih, Boolean(role.is_narration || b.kind === "narration"));
+          }
+        });
+      });
+      saveCfg();
+      renderCanvas();
+    };
+    $("mGlobalSizeSlider")?.addEventListener("input", (e) => applyMobileGlobalFontSize(e.target.value));
+    $("mGlobalSizeInput")?.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      if (v >= 12 && v <= 200) applyMobileGlobalFontSize(v);
+    });
+    $("mGlobalSizeInput")?.addEventListener("change", (e) => applyMobileGlobalFontSize(e.target.value));
+
     $("mBtnAddRole").addEventListener("click", () => {
       const idx = state.roles.filter((r) => !r.is_narration).length + 1;
       const cols = ["#FF3B7F", "#2563EB", "#EA580C", "#059669", "#7C3AED"];
@@ -1458,7 +1490,7 @@
         color: cols[(idx - 1) % cols.length],
         stroke: true,
         stroke_color: "#FFFFFF",
-        size: 36,
+        size: Number(state.cfg.globalFontSize || 36),
         align: "center",
         bg_enabled: false,
         bg_color: "#0F172A",
@@ -1535,6 +1567,11 @@
   }
 
   function syncSettingsUI() {
+    const gSz = Number(state.cfg.globalFontSize || 36);
+    if ($("mGlobalSizeSlider")) $("mGlobalSizeSlider").value = Math.min(160, Math.max(14, gSz));
+    if ($("mGlobalSizeInput")) $("mGlobalSizeInput").value = gSz;
+    if ($("mGlobalSizeVal")) $("mGlobalSizeVal").textContent = `${gSz} px`;
+    state.roles.forEach((r) => { r.size = gSz; });
     $("mBrushSlider").value = state.cfg.brushRadius;
     $("mBrushVal").textContent = state.cfg.brushRadius;
     $("mStrengthSlider").value = state.cfg.strength;

@@ -150,6 +150,28 @@ prompt: 1girl, magic_staff
             ("小红", "inner", "（刚好我也想吃拉面。）"),
         ])
 
+    def test_large_font_size_not_shrunk_by_stale_box_height(self):
+        import numpy as np
+        import brush_censor
+        import smart_layout
+
+        # 模拟 832x1216 动漫图上一个为 36px 字号生成的旧小框，改成 100px 字号后必须真正放大到 100px！
+        img = np.full((1216, 832, 3), 240, dtype=np.uint8)
+        small_box = [100, 100, 360, 190]
+        res50 = brush_censor.draw_text_box_enhanced(img.copy(), small_box, "测试放大字号！", "", size=50)
+        res100 = brush_censor.draw_text_box_enhanced(img.copy(), small_box, "测试放大字号！", "", size=100)
+        self.assertEqual(res50["size"], 50)
+        self.assertEqual(res100["size"], 100)
+        self.assertFalse(res100["shrunk"])
+
+        # resize_box_for_font 应随字号增大同步撑开边框且不超出图片边界
+        grown = smart_layout.resize_box_for_font(small_box, "测试放大字号！", 100, 832, 1216)
+        self.assertGreater(grown[2] - grown[0], small_box[2] - small_box[0])
+        self.assertGreater(grown[3] - grown[1], small_box[3] - small_box[1])
+        self.assertGreaterEqual(grown[0], 0)
+        self.assertLessEqual(grown[2], 832)
+        self.assertLessEqual(grown[3], 1216)
+
 
 if __name__ == "__main__":
     unittest.main()

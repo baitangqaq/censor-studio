@@ -125,13 +125,13 @@ def _estimate_box_size(
     if is_narration:
         # 背景/时间条：紧凑横向单行或双行胶囊
         target_w = int(eff_chars * font_size * 1.15 + font_size * 1.8)
-        bw = max(int(img_w * 0.18), min(int(img_w * 0.52), target_w))
+        bw = max(int(img_w * 0.18), min(int(img_w * 0.88), target_w))
         chars_per_line = max(4.0, (bw - font_size * 1.2) / max(12.0, font_size))
         n_lines = max(1, int(math.ceil(eff_chars / chars_per_line)))
         bh = int(n_lines * font_size * 1.38 + font_size * 0.9)
-        return bw, max(int(font_size * 1.8), min(int(img_h * 0.20), bh))
+        return bw, max(int(font_size * 1.8), min(int(img_h * 0.45), bh))
 
-    # 对话框：优先控制在每行 8~14 个中文字符，视觉最像漫画气泡
+    # 对话框：优先控制在每行 8~14 个中文字符，大字号自动放宽最大宽度避免被旧上限强行压小
     if eff_chars <= 8:
         ideal_cpl = max(5.0, eff_chars + 0.5)
     elif eff_chars <= 22:
@@ -143,10 +143,10 @@ def _estimate_box_size(
 
     raw_w = int(ideal_cpl * font_size * 1.08 + font_size * 0.9)
     min_w = int(img_w * 0.18)
-    max_w = int(img_w * 0.44)
+    max_w = int(img_w * 0.88)
     bw = max(min_w, min(max_w, raw_w))
 
-    actual_cpl = max(4.0, (bw - font_size * 0.6) / max(12.0, font_size * 1.02))
+    actual_cpl = max(2.5, (bw - font_size * 0.6) / max(12.0, font_size * 1.02))
     # 考虑显式换行
     explicit_lines = clean.split("\n")
     total_lines = 0
@@ -155,8 +155,29 @@ def _estimate_box_size(
         total_lines += max(1, int(math.ceil(max(1.0, lc) / actual_cpl)))
 
     bh = int(total_lines * font_size * 1.32 + font_size * 0.85)
-    bh = max(int(font_size * 1.9), min(int(img_h * 0.36), bh))
+    bh = max(int(font_size * 1.8), min(int(img_h * 0.82), bh))
     return bw, bh
+
+
+def resize_box_for_font(
+    box: Sequence[float],
+    text: str,
+    font_size: int,
+    img_w: int,
+    img_h: int,
+    is_narration: bool = False,
+) -> list[int]:
+    """保持字框中心位置不变，按新字号重算舒适的边界框并钳制在图片内。"""
+    if not box or len(box) < 4:
+        return [20, 20, min(img_w - 20, 320), min(img_h - 20, 140)]
+    cx = (float(box[0]) + float(box[2])) * 0.5
+    cy = (float(box[1]) + float(box[3])) * 0.5
+    bw, bh = _estimate_box_size(img_w, img_h, text or "台词", max(10, int(font_size)), is_narration=is_narration)
+    bw = min(max(32, img_w - 16), bw)
+    bh = min(max(24, img_h - 16), bh)
+    x1 = int(round(max(8.0, min(img_w - 8.0 - bw, cx - bw * 0.5))))
+    y1 = int(round(max(8.0, min(img_h - 8.0 - bh, cy - bh * 0.5))))
+    return [x1, y1, x1 + bw, y1 + bh]
 
 
 def _find_best_rect(

@@ -431,8 +431,9 @@ def _suggest_narration(
     return scene_key, is_act_first, scene_key, prev_clock_min
 
 
-def build_default_roles(role_names: list[str], default_font: str = "") -> list[dict[str, Any]]:
+def build_default_roles(role_names: list[str], default_font: str = "", default_size: int = 36) -> list[dict[str, Any]]:
     """为角色列表生成高辨识度默认样式 + 固定的背景/时间第三色槽。"""
+    sz = max(12, min(200, int(default_size or 36)))
     roles: list[dict[str, Any]] = []
     seen = set()
     for name in role_names:
@@ -450,7 +451,7 @@ def build_default_roles(role_names: list[str], default_font: str = "") -> list[d
             "stroke": pal["stroke"],
             "stroke_color": pal["stroke_color"],
             "font": default_font,
-            "size": 36,
+            "size": sz,
             "align": "center",
             "bg_enabled": pal["bg_enabled"],
             "bg_color": "#0F172A",
@@ -459,6 +460,7 @@ def build_default_roles(role_names: list[str], default_font: str = "") -> list[d
 
     nar = dict(DEFAULT_NARRATION_STYLE)
     nar["font"] = default_font
+    nar["size"] = sz
     roles.append(nar)
     return roles
 
@@ -722,8 +724,9 @@ def _extract_block_shots(lines: list[str]) -> list[dict[str, Any]]:
     return [sh for sh in shots if sh["dialogue_lines"]]
 
 
-def parse_script_local(raw_text: str, default_font: str = "") -> dict[str, Any]:
+def parse_script_local(raw_text: str, default_font: str = "", default_size: int = 36) -> dict[str, Any]:
     """本地解析分镜表/剧本文档，返回结构化 shots / items / roles。"""
+    sz = max(12, min(200, int(default_size or 36)))
     lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
     # 阶段 1：结构化分镜表（Markdown 管道表 + TSV）
@@ -751,7 +754,7 @@ def parse_script_local(raw_text: str, default_font: str = "") -> dict[str, Any]:
         and (speaker_counter[default_protagonist] / total_mentions) >= 0.50
     )
 
-    roles = build_default_roles(ordered_speakers or ["角色A", "角色B"], default_font=default_font)
+    roles = build_default_roles(ordered_speakers or ["角色A", "角色B"], default_font=default_font, default_size=sz)
     name_to_role_id = {r["name"]: r["id"] for r in roles if not r.get("is_narration")}
 
     def ensure_role(name: str) -> str:
@@ -771,7 +774,7 @@ def parse_script_local(raw_text: str, default_font: str = "") -> dict[str, Any]:
                 "stroke": pal["stroke"],
                 "stroke_color": pal["stroke_color"],
                 "font": default_font,
-                "size": 36,
+                "size": sz,
                 "align": "center",
                 "bg_enabled": pal["bg_enabled"],
                 "bg_color": "#0F172A",
