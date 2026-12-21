@@ -251,7 +251,7 @@ class MainActivity : AppCompatActivity() {
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "1.0.0"
+        fun getAppVersion(): String = "1.0.1"
 
         @JavascriptInterface
         fun saveImageToGallery(

@@ -29,14 +29,40 @@ window.CSEngine = (() => {
 
   const TIME_PLACE_HINTS = [
     "次日", "第二天", "翌晨", "清晨", "早晨", "早上", "上午", "午休", "中午",
-    "下午", "傍晚", "黄昏", "放学后", "当晚", "夜晚", "深夜", "夜里", "几分钟后",
-    "几十秒后", "片刻后", "不久后", "回到家", "校门口", "酒吧", "教室", "走廊",
-    "厕所", "洗手间", "天台", "公寓", "卧室", "浴室", "玄关", "上学路上", "回家路",
-    "废弃工厂", "社团教室", "出租屋",
+    "下午", "傍晚", "黄昏", "放学后", "当晚", "夜晚", "深夜", "夜里", "破晓", "黎明",
+    "几分钟后", "几十秒后", "片刻后", "不久后",
+    "回到家", "校门口", "酒吧", "教室", "走廊", "厕所", "公厕", "洗手间",
+    "天台", "公寓", "卧室", "浴室", "玄关", "上学路上", "回家路",
+    "废弃工厂", "社团教室", "出租屋", "王座厅", "王座大厅", "地下兽巢", "触手池", "情趣酒店", "酒店",
   ];
 
-  const INVALID_SPEAKERS = new Set(["注", "备注", "低声", "小声", "旁白提示", "提示", "说明", "画面", "镜头"]);
+  const INVALID_SPEAKERS = new Set([
+    "注", "备注", "说明", "提示", "低声", "小声", "轻声", "旁白提示",
+    "画面", "镜头", "场景", "视角", "构图", "服装", "服装基准", "表情", "动作", "细节",
+    "提示词", "正面提示词", "负面提示词", "标签", "反推", "风格", "画风", "光影",
+    "数据基准", "核心设定", "篇幅结构", "篇幅分配", "分镜结构", "角色与服装设定",
+    "主角", "女主", "男主", "对手", "对手设定", "配角", "性格", "性格与语感", "性格外壳",
+    "常服", "校服", "魔法少女装", "变身后", "生理特征",
+    "时间轴", "时间流弧线", "去说明文校准", "本版台词核心升级", "严格遵守要求",
+    "融合度", "写字", "进度", "阶段", "状态", "总结", "小结",
+    "tag", "tags", "prompt", "negative", "neg", "scene", "shot", "unit", "note", "notes", "sfx",
+  ]);
   const QUOTE_PAIRS = [["「", "」"], ["『", "』"], ["“", "”"], ['"', '"']];
+
+  const ACT_RE = /^\s*(?:#{1,3}\s*)?(?:第[一二三四五六七八九十0-9]+[幕章回节部篇][：:\s·•\-—].*|(?:前章|中章|后章|尾章|终章|序章|番外)(?:[·•：:\s].*)?|\d+[A-Z]\.\s*.+)$/;
+  const SHOT_ID_RE = /^(?:第\s*)?(?:[A-Za-z]{0,5}|镜|图|页|单元|场)?\s*#?(\d{1,4})(?:\s*[–—\-~至到]\s*(?:[A-Za-z]{0,5}|镜|图|页|单元|场)?\s*#?(\d{1,4}))?(?:\s*[镜页场张])?$/;
+  const BLOCK_SHOT_RE = /^\s*(?:#{2,5}\s+|\*\*|__)(?:第\s*)?(?:[A-Za-z]{0,5}|镜|图|页|单元|场)?\s*#?(\d{1,4})(?:\s*[–—\-~至到]\s*(?:[A-Za-z]{0,5}|镜|图|页|单元|场)?\s*#?(\d{1,4}))?(?:\s*[镜页场])?(?:\*\*|__)?(?:\s*[:：·•\-—|]\s*(.*)|\s+(.*))?$/;
+  const SUBNUM_RE = /^\s*#?(\d{1,4})\s*[：:]\s*(.+)$/;
+  const SPEAKER_RE = /^\s*([^\s：:「『"“”（）()|#*>`\[\]【】=\\]{1,16})(?:\s*[（(]([^）)]{1,45})[）)])?\s*[：:]\s*(.+)$/;
+  const INNER_RE = /^\s*[（(](.+)[）)]\s*$/;
+  const BEAT_HEADER_RE = /^\s*【([^】]{1,140})】\s*$/;
+  const BEAT_CLOCK_RE = /^(\d{1,2}:\d{2})\s+([^·•｜|（(]+)/;
+  const NON_DIALOGUE_FIELD_RE = /^(?:画面|镜头|场景|视角|构图|服装|服装基准|表情|动作|细节|提示词|正面提示词|负面提示词|标签|反推|光影|备注|注|说明|提示|主角|女主|男主|对手|对手设定|常服|校服|魔法少女装|变身后|数据基准|核心设定|篇幅结构|篇幅分配|分镜结构|时间流弧线|去说明文校准|本版台词核心升级|严格遵守要求|融合度|tags?|prompts?|negative|scene|shot|note)s?$/i;
+  const DIALOGUE_FIELD_RE = /^(?:台词|对话|对白|配文|气泡|潜台词|独白|内心|内心独白|心理独白|旁白|dialogue|script|text)$/i;
+  const HEADER_SHOT_RE = /(?:单元|镜号|编号|序号|页码|分镜|场次|shot|scene|unit|^no\.?$|^#$)/i;
+  const HEADER_DIALOGUE_RE = /(?:台词|对话|对白|气泡|潜台词|独白|配文|剧本|文案|嵌字|dialogue|script)/i;
+  const HEADER_IMG_RE = /(?:图片序号|图号|图片|张数|image|frame|range)/i;
+  const HEADER_TAG_RE = /(?:tags?|prompts?|提示词|反推|danbooru|权重)/i;
 
   function uid() {
     return Math.random().toString(36).slice(2, 11);
@@ -45,12 +71,10 @@ window.CSEngine = (() => {
   // -------------------- 1. 自动编码文本解码（UTF-8 / GB18030） --------------------
   function decodeTextBytes(buffer) {
     const bytes = new Uint8Array(buffer);
-    // 尝试严格 UTF-8
     try {
       const dec = new TextDecoder("utf-8", { fatal: true });
       return dec.decode(bytes).replace(/^\uFEFF/, "");
     } catch (_) {}
-    // 回退 GB18030 / GBK（完美支持 Windows 中文文档）
     try {
       return new TextDecoder("gb18030").decode(bytes);
     } catch (_) {
@@ -58,7 +82,7 @@ window.CSEngine = (() => {
     }
   }
 
-  // -------------------- 2. 角色样式与文档解析器 --------------------
+  // -------------------- 2. 角色样式与 V2 抗污染智能文档解析器 --------------------
   function buildDefaultRoles(roleNames) {
     const roles = [];
     const seen = new Set();
@@ -86,8 +110,83 @@ window.CSEngine = (() => {
     return roles;
   }
 
+  function stripMdInline(s) {
+    let out = String(s || "").trim();
+    if (!out) return "";
+    out = out.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+    for (let i = 0; i < 3; i++) {
+      const prev = out;
+      out = out.replace(/\*\*([^*\n]+?)\*\*/g, "$1");
+      out = out.replace(/__([^_\n]+?)__/g, "$1");
+      out = out.replace(/~~([^~\n]+?)~~/g, "$1");
+      out = out.replace(/`([^`\n]+?)`/g, "$1");
+      out = out.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, "$1$2");
+      if (out === prev) break;
+    }
+    out = out.trim();
+    if (out.length >= 2 && out.startsWith("*") && out.endsWith("*")) {
+      out = out.replace(/^\*+|\*+$/g, "").trim();
+    }
+    return out;
+  }
+
+  function splitCellLines(cell) {
+    return String(cell || "").replace(/<br\s*\/?>/gi, "\n").split("\n").map((s) => s.trim()).filter(Boolean);
+  }
+
+  function isMdSeparatorRow(line) {
+    const s = String(line || "").trim();
+    return s.includes("-") && s.includes("|") && /^[\s|:\-]+$/.test(s);
+  }
+
+  function isHorizontalRule(line) {
+    return /^\s*([-*_])(?:\s*\1){2,}\s*$/.test(String(line || ""));
+  }
+
+  function isDanbooruTagText(s) {
+    const clean = stripMdInline(s).trim();
+    if (clean.length < 10 || (clean.match(/,/g) || []).length < 2) return false;
+    const noSpace = clean.replace(/\s+/g, "");
+    if (!noSpace.length) return false;
+    let ok = 0;
+    for (let i = 0; i < noSpace.length; i++) {
+      const ch = noSpace[i];
+      if (/^[A-Za-z0-9_,:/\-()[\]{}]$/.test(ch)) ok++;
+    }
+    return (ok / noSpace.length) >= 0.80;
+  }
+
+  function splitMdPipeCells(rawLine) {
+    let s = String(rawLine || "").trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+    const placeholder = "\u0000PIPE\u0000";
+    return s.replace(/\\\|/g, placeholder).split("|").map((p) => p.replaceAll(placeholder, "|").trim());
+  }
+
+  function parseShotId(cell) {
+    const clean = stripMdInline(cell).trim();
+    if (!clean) return null;
+    const m = clean.match(SHOT_ID_RE);
+    if (!m) return null;
+    const s1 = Number(m[1]);
+    const s2 = m[2] ? Number(m[2]) : s1;
+    return [s1, Math.max(s1, s2)];
+  }
+
+  function isValidSpeaker(name) {
+    const n = stripMdInline(name).trim();
+    if (!n || n.length > 14 || /^\d+$/.test(n)) return false;
+    if (INVALID_SPEAKERS.has(n) || INVALID_SPEAKERS.has(n.toLowerCase())) return false;
+    if (NON_DIALOGUE_FIELD_RE.test(n)) return false;
+    if (/^(?:第[一二三四五六七八九十0-9]+[幕章回节阶段部]|前章|中章|后章|尾章|终章|序章)/.test(n)) return false;
+    if (/[|#*>`[\]【】=\\/。！？，、；…—\t]/.test(n)) return false;
+    if (/^[-+•·.]/.test(n)) return false;
+    return true;
+  }
+
   function stripOuterQuotes(s) {
-    const t = s.trim();
+    const t = String(s || "").trim();
     for (const [lq, rq] of QUOTE_PAIRS) {
       if (t.length >= 2 && t.startsWith(lq) && t.endsWith(rq)) {
         return t.slice(lq.length, t.length - rq.length).trim();
@@ -96,16 +195,25 @@ window.CSEngine = (() => {
     return t;
   }
 
+  function cleanSpokenStagePrefix(spoken) {
+    const s = String(spoken || "").trim();
+    const mSub = s.match(/^(?:低声|小声|轻声|冷声|微弱)[：:]\s*(.+)$/);
+    if (mSub) return mSub[1].trim();
+    const mAct = s.match(/^[（(][^）)]{1,24}[：:]\s*([^）)]+)[）)]$/);
+    if (mAct) return mAct[1].trim();
+    return s;
+  }
+
   function extractDialogueAndInner(content) {
-    const text = content.trim();
+    const text = stripMdInline(content);
     if (!text) return [];
-    const mInner = text.match(/^\s*[（(](.+)[）)]\s*$/);
+    const mInner = text.match(INNER_RE);
     if (mInner) {
       let body = mInner[1].trim();
       if (body.includes("：") || body.includes(":")) {
-        const parts = body.split(/[：:]/);
-        if (parts[0].length <= 18 && parts.slice(1).join("：").trim()) {
-          body = parts.slice(1).join("：").trim();
+        const idx = body.search(/[：:]/);
+        if (idx > 0 && idx <= 18 && body.slice(idx + 1).trim()) {
+          body = body.slice(idx + 1).trim();
         }
       }
       return [[`（${body}）`, true]];
@@ -114,18 +222,12 @@ window.CSEngine = (() => {
       if (text.startsWith(lq)) {
         const endIdx = text.indexOf(rq, lq.length);
         if (endIdx !== -1) {
-          let spoken = text.slice(lq.length, endIdx).trim();
-          const rest = text.slice(endIdx + rq.length).trim();
+          const spoken = text.slice(lq.length, endIdx).trim();
+          const rest = stripMdInline(text.slice(endIdx + rq.length));
           const out = [];
-          if (spoken) {
-            const mSub = spoken.match(/^(?:低声|小声|轻声)[：:]\s*(.+)$/);
-            if (mSub) spoken = mSub[1].trim();
-            const mAct = spoken.match(/^[（(][^）)]{2,24}[：:]\s*([^）)]+)[）)]$/);
-            if (mAct) spoken = mAct[1].trim();
-            out.push([spoken, false]);
-          }
+          if (spoken) out.push([cleanSpokenStagePrefix(spoken), false]);
           if (rest) {
-            const mTail = rest.match(/^\s*[（(](.+)[）)]\s*$/);
+            const mTail = rest.match(INNER_RE);
             if (mTail) out.push([`（${mTail[1].trim()}）`, true]);
             else out.push([stripOuterQuotes(rest), false]);
           }
@@ -133,81 +235,348 @@ window.CSEngine = (() => {
         }
       }
     }
-    return [[stripOuterQuotes(text), false]];
+    return [[cleanSpokenStagePrefix(stripOuterQuotes(text)), false]];
   }
 
-  function suggestNarration(sceneText, prevSceneKey) {
-    const clean = String(sceneText || "").replace(/[·•\-—/]+/g, " ").trim();
+  function analyzeTableHeader(cells) {
+    const cleaned = cells.map((c) => stripMdInline(c).trim());
+    if (cleaned.length < 2) return null;
+    let shotCol = null;
+    let dialogueCol = null;
+    let dialogueScore = -1;
+    let imgCol = null;
+    const tagCols = new Set();
+
+    cleaned.forEach((h, i) => {
+      if (!h) return;
+      if (shotCol === null && HEADER_SHOT_RE.test(h) && !HEADER_IMG_RE.test(h)) {
+        shotCol = i;
+        return;
+      }
+      if (HEADER_DIALOGUE_RE.test(h)) {
+        const sc = /台词|对话|气泡|潜台词|配文|对白/.test(h) ? 3 : 1;
+        if (sc >= dialogueScore) {
+          dialogueScore = sc;
+          dialogueCol = i;
+        }
+        return;
+      }
+      if (imgCol === null && HEADER_IMG_RE.test(h)) {
+        imgCol = i;
+        return;
+      }
+      if (HEADER_TAG_RE.test(h)) {
+        tagCols.add(i);
+      }
+    });
+
+    if (shotCol === null && dialogueCol === null) return null;
+    if (shotCol === null) shotCol = 0;
+    if (dialogueCol === null) {
+      for (let i = cleaned.length - 1; i >= 0; i--) {
+        if (i !== shotCol && !tagCols.has(i)) { dialogueCol = i; break; }
+      }
+      if (dialogueCol === null) dialogueCol = cleaned.length - 1;
+    }
+    const sceneCols = [];
+    for (let i = 0; i < cleaned.length; i++) {
+      if (i !== shotCol && i !== dialogueCol && i !== imgCol && !tagCols.has(i)) sceneCols.push(i);
+    }
+    return { shotCol, dialogueCol, imgCol, tagCols, sceneCols };
+  }
+
+  function inferDialogueColFromCells(cells, shotCol = 0) {
+    let bestIdx = cells.length - 1;
+    let bestScore = -10;
+    cells.forEach((c, i) => {
+      if (i === shotCol || isDanbooruTagText(c)) return;
+      let score = 0;
+      if (QUOTE_PAIRS.some(([lq]) => c.includes(lq))) score += 4;
+      if (/<br/i.test(c)) score += 2;
+      if (/[：:]\s*[「『"“”（(]/.test(stripMdInline(c))) score += 4;
+      if (/[（(].{2,}[）)]/.test(c)) score += 1;
+      if (score > bestScore || (score === bestScore && i > bestIdx)) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    });
+    return bestIdx;
+  }
+
+  function clockToMinutes(hhmm) {
+    const parts = String(hhmm || "").split(":");
+    if (parts.length < 2) return -1;
+    return Number(parts[0]) * 60 + Number(parts[1]);
+  }
+
+  function suggestNarration(sceneText, beatTitle, prevSceneKey, prevClockMin, isActFirst) {
+    if (beatTitle) {
+      const mClk = beatTitle.trim().match(BEAT_CLOCK_RE);
+      if (mClk) {
+        const hhmm = mClk[1];
+        const label = mClk[2].trim().replace(/[①②③④⑤⑥⑦⑧⑨⑩].*$/, "").trim().slice(0, 14);
+        const nar = label ? `${hhmm} · ${label}` : hhmm;
+        const curMin = clockToMinutes(hhmm);
+        let delta = prevClockMin >= 0 ? (curMin - prevClockMin) : 999;
+        if (delta < 0) delta += 24 * 60;
+        const majorJump = isActFirst || prevClockMin < 0 || delta >= 120;
+        if (nar !== prevSceneKey) return [nar, majorJump, nar, curMin];
+        return [null, false, prevSceneKey, curMin];
+      }
+    }
+    const clean = `${beatTitle || ""} ${sceneText || ""}`.replace(/[·•\-—/]+/g, " ").trim();
     const matched = TIME_PLACE_HINTS.filter((kw) => clean.includes(kw));
-    if (!matched.length) return [null, prevSceneKey];
+    if (!matched.length) return [null, false, prevSceneKey, prevClockMin];
     const keyTokens = [];
     for (const kw of matched) {
       if (!keyTokens.some((ex) => ex.includes(kw))) keyTokens.push(kw);
       if (keyTokens.length >= 2) break;
     }
     const key = keyTokens.join(" · ");
-    if (key === prevSceneKey) return [null, prevSceneKey];
-    return [key, key];
+    if (key === prevSceneKey) return [null, false, prevSceneKey, prevClockMin];
+    return [key, isActFirst, key, prevClockMin];
   }
 
-  function parseScriptLocal(rawText) {
-    const lines = String(rawText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-    const SHOT_RE = /^\s*#?(\d{1,4})(?:\s*[–—\-~至]\s*#?(\d{1,4}))?\s*\t(.+)$/;
-    const MD_RE = /^\s*\|?\s*#?(\d{1,4})(?:\s*[–—\-~至]\s*#?(\d{1,4}))?\s*\|(.+)$/;
-    const ACT_RE = /^\s*(第[一二三四五六七八九十0-9]+[幕章回节][：:\s].*|^\d+[A-Z]\.\s*.+)$/;
-    const HDR_RE = /^\s*(镜号|编号|页码|序号)\s*[\t|]/;
-    const SUBNUM_RE = /^\s*#?(\d{1,4})\s*[：:]\s*(.+)$/;
-    const SPEAKER_RE = /^\s*([^\s：:「『"“”（）()]{1,16})(?:\s*[（(]([^）)]{1,45})[）)])?\s*[：:]\s*(.+)$/;
-    const INNER_RE = /^\s*[（(](.+)[）)]\s*$/;
+  function extractBeatAndDialogueLines(rawCell) {
+    const subLines = splitCellLines(rawCell);
+    const beatParts = [];
+    const dlgLines = [];
+    for (const sl of subLines) {
+      const clean = stripMdInline(sl);
+      if (!clean) continue;
+      const mBeat = clean.match(BEAT_HEADER_RE);
+      if (mBeat) {
+        beatParts.push(mBeat[1].trim());
+        continue;
+      }
+      if (isDanbooruTagText(clean)) continue;
+      dlgLines.push(clean);
+    }
+    return [beatParts.join(" · "), dlgLines];
+  }
 
+  function extractTableShots(lines) {
     const shots = [];
     let currentShot = null;
     let currentAct = "";
+    let mdSchema = null;
+    let tsvSchema = null;
+    let inCodeFence = false;
+
+    for (let idx = 0; idx < lines.length; idx++) {
+      const rawLine = lines[idx];
+      const line = rawLine.trim();
+      if (line.startsWith("```")) {
+        inCodeFence = !inCodeFence;
+        currentShot = null;
+        continue;
+      }
+      if (inCodeFence || !line) continue;
+      if (isHorizontalRule(line) || line.startsWith(">")) {
+        currentShot = null;
+        continue;
+      }
+      if (isMdSeparatorRow(line)) continue;
+
+      if (!rawLine.includes("\t") && !line.startsWith("|")) {
+        if (line.startsWith("#")) {
+          if (ACT_RE.test(line)) currentAct = line.replace(/^#{1,6}\s*/, "").trim();
+          currentShot = null;
+          mdSchema = null;
+          continue;
+        }
+        if (ACT_RE.test(line)) {
+          currentAct = line;
+          currentShot = null;
+          mdSchema = null;
+          tsvSchema = null;
+          continue;
+        }
+        if (line.startsWith("(注：") || line.startsWith("（注：")) {
+          currentShot = null;
+          continue;
+        }
+      }
+
+      // A. TSV 分镜行
+      if (rawLine.includes("\t") && !line.startsWith("|")) {
+        const cols = rawLine.split("\t").map((c) => c.trim());
+        const hdr = analyzeTableHeader(cols);
+        if (hdr && !parseShotId(cols[hdr.shotCol])) {
+          tsvSchema = hdr;
+          currentShot = null;
+          continue;
+        }
+        const shotCol = (tsvSchema && tsvSchema.shotCol < cols.length) ? tsvSchema.shotCol : 0;
+        const sid = parseShotId(cols[shotCol]);
+        if (sid) {
+          const [sStart, sEnd] = sid;
+          let dCol, sCols, imgCol = null;
+          if (tsvSchema && tsvSchema.dialogueCol < cols.length) {
+            dCol = tsvSchema.dialogueCol;
+            sCols = tsvSchema.sceneCols.filter((c) => c < cols.length);
+            imgCol = (tsvSchema.imgCol !== null && tsvSchema.imgCol < cols.length) ? tsvSchema.imgCol : null;
+          } else {
+            dCol = inferDialogueColFromCells(cols, shotCol);
+            sCols = cols.map((_, i) => i).filter((i) => i !== shotCol && i !== dCol && !isDanbooruTagText(cols[i]));
+          }
+          const [beatTitle, dlgLines] = extractBeatAndDialogueLines(cols[dCol]);
+          const sceneParts = [];
+          if (imgCol !== null && cols[imgCol]) sceneParts.push(`图${stripMdInline(cols[imgCol])}`);
+          if (beatTitle) sceneParts.push(beatTitle);
+          for (const ci of sCols) {
+            const sc = stripMdInline(cols[ci]);
+            if (sc && !isDanbooruTagText(sc)) sceneParts.push(sc);
+          }
+          currentShot = {
+            shot_start: sStart,
+            shot_end: sEnd,
+            act: currentAct,
+            beat_title: beatTitle,
+            scene: sceneParts.join(" · "),
+            dialogue_lines: dlgLines,
+          };
+          shots.push(currentShot);
+          continue;
+        }
+      }
+
+      // B. Markdown 管道表行
+      if (line.startsWith("|") || (line.match(/\|/g) || []).length >= 2) {
+        const cells = splitMdPipeCells(rawLine);
+        if (cells.length < 2) continue;
+        const nextLine = idx + 1 < lines.length ? lines[idx + 1].trim() : "";
+        const isFollowedBySep = isMdSeparatorRow(nextLine);
+        const hdr = analyzeTableHeader(cells);
+        if (isFollowedBySep || (hdr && !parseShotId(cells[hdr.shotCol]))) {
+          if (hdr) mdSchema = hdr;
+          currentShot = null;
+          continue;
+        }
+        let shotCol = (mdSchema && mdSchema.shotCol < cells.length) ? mdSchema.shotCol : 0;
+        let sid = parseShotId(cells[shotCol]);
+        if (!sid && shotCol !== 0) {
+          sid = parseShotId(cells[0]);
+          if (sid) shotCol = 0;
+        }
+        if (sid) {
+          const [sStart, sEnd] = sid;
+          let dCol, sCols, imgCol = null;
+          if (mdSchema && mdSchema.dialogueCol < cells.length) {
+            dCol = mdSchema.dialogueCol;
+            sCols = mdSchema.sceneCols.filter((c) => c < cells.length);
+            imgCol = (mdSchema.imgCol !== null && mdSchema.imgCol < cells.length) ? mdSchema.imgCol : null;
+          } else {
+            dCol = inferDialogueColFromCells(cells, shotCol);
+            sCols = cells.map((_, i) => i).filter((i) => i !== shotCol && i !== dCol && !isDanbooruTagText(cells[i]));
+          }
+          const [beatTitle, dlgLines] = extractBeatAndDialogueLines(cells[dCol]);
+          const sceneParts = [];
+          if (imgCol !== null && cells[imgCol]) {
+            const imgStr = stripMdInline(cells[imgCol]);
+            const mRng = imgStr.match(/^([0-9]+(?:\s*[-–—~]\s*[0-9]+)?)/);
+            sceneParts.push(mRng ? `图${mRng[1]}` : imgStr);
+          }
+          if (beatTitle) sceneParts.push(beatTitle);
+          for (const ci of sCols) {
+            const sc = stripMdInline(cells[ci]);
+            if (sc && !isDanbooruTagText(sc)) sceneParts.push(sc);
+          }
+          currentShot = {
+            shot_start: sStart,
+            shot_end: sEnd,
+            act: currentAct,
+            beat_title: beatTitle,
+            scene: sceneParts.join(" · "),
+            dialogue_lines: dlgLines,
+          };
+          shots.push(currentShot);
+          continue;
+        }
+      }
+
+      // C. 跨行延续对话
+      if (currentShot) {
+        const clean = stripMdInline(line);
+        if (!clean || isDanbooruTagText(clean)) continue;
+        const mSp = clean.match(SPEAKER_RE);
+        if (
+          (mSp && isValidSpeaker(mSp[1])) ||
+          INNER_RE.test(clean) ||
+          SUBNUM_RE.test(clean) ||
+          QUOTE_PAIRS.some(([lq]) => clean.startsWith(lq))
+        ) {
+          currentShot.dialogue_lines.push(clean);
+        }
+      }
+    }
+    return shots;
+  }
+
+  function extractBlockShots(lines) {
+    const shots = [];
+    let currentShot = null;
+    let currentAct = "";
+    let inCodeFence = false;
 
     for (const rawLine of lines) {
       const line = rawLine.trim();
-      if (!line || HDR_RE.test(line)) continue;
-      if (ACT_RE.test(line) && !rawLine.includes("\t") && !line.startsWith("#")) {
-        currentAct = line;
+      if (line.startsWith("```")) { inCodeFence = !inCodeFence; continue; }
+      if (inCodeFence || !line || isHorizontalRule(line) || isMdSeparatorRow(line) || line.startsWith(">")) continue;
+      if (ACT_RE.test(line)) {
+        currentAct = line.replace(/^#{1,6}\s*/, "").trim();
         currentShot = null;
         continue;
       }
-      if (line.startsWith("(注：") || line.startsWith("（注：")) {
-        currentShot = null;
-        continue;
-      }
-      const mTsv = rawLine.match(SHOT_RE);
-      const mMd = mTsv ? null : rawLine.match(MD_RE);
-      if (mTsv || mMd) {
-        const m = mTsv || mMd;
-        const sStart = Number(m[1]);
-        const sEnd = m[2] ? Number(m[2]) : sStart;
-        const cols = mTsv
-          ? m[3].split("\t").map((c) => c.trim())
-          : m[3].replace(/^\|+|\|+$/g, "").split("|").map((c) => c.trim());
-        const dialogueCol = cols.length ? cols[cols.length - 1] : "";
-        const sceneCol = cols.slice(0, -1).filter(Boolean).join(" · ");
+      const mBlk = line.match(BLOCK_SHOT_RE);
+      if (mBlk && !/^\s*[-*+]\s+/.test(rawLine)) {
+        const s1 = Number(mBlk[1]);
+        const s2 = mBlk[2] ? Number(mBlk[2]) : s1;
+        const title = stripMdInline((mBlk[3] || mBlk[4] || "").trim());
         currentShot = {
-          shot_start: sStart,
-          shot_end: sEnd,
+          shot_start: s1,
+          shot_end: Math.max(s1, s2),
           act: currentAct,
-          scene: sceneCol,
-          dialogue_lines: dialogueCol ? [dialogueCol] : [],
+          beat_title: title,
+          scene: title,
+          dialogue_lines: [],
         };
         shots.push(currentShot);
         continue;
       }
-      if (currentShot) {
-        if (
-          SPEAKER_RE.test(line) ||
-          INNER_RE.test(line) ||
-          SUBNUM_RE.test(line) ||
-          QUOTE_PAIRS.some(([lq]) => line.startsWith(lq))
-        ) {
-          currentShot.dialogue_lines.push(line);
+      if (!currentShot) continue;
+      const bodyRaw = line.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, "");
+      for (const sub of splitCellLines(bodyRaw)) {
+        const clean = stripMdInline(sub);
+        if (!clean || isDanbooruTagText(clean)) continue;
+        const mBeat = clean.match(BEAT_HEADER_RE);
+        if (mBeat) {
+          if (!currentShot.beat_title) currentShot.beat_title = mBeat[1].trim();
+          continue;
+        }
+        const mSp = clean.match(SPEAKER_RE);
+        if (mSp) {
+          const label = mSp[1].trim();
+          const val = mSp[3].trim();
+          if (DIALOGUE_FIELD_RE.test(label)) {
+            if (val && !isDanbooruTagText(val)) currentShot.dialogue_lines.push(val);
+            continue;
+          }
+          if (isValidSpeaker(label)) currentShot.dialogue_lines.push(clean);
+          continue;
+        }
+        if (INNER_RE.test(clean) || QUOTE_PAIRS.some(([lq]) => clean.startsWith(lq))) {
+          currentShot.dialogue_lines.push(clean);
         }
       }
     }
+    return shots.filter((sh) => sh.dialogue_lines.length > 0);
+  }
+
+  function parseScriptLocal(rawText) {
+    const lines = String(rawText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    let shots = extractTableShots(lines);
+    if (!shots.length) shots = extractBlockShots(lines);
 
     const speakerCounts = new Map();
     for (const sh of shots) {
@@ -215,17 +584,22 @@ window.CSEngine = (() => {
         const mSub = dl.match(SUBNUM_RE);
         const body = mSub ? mSub[2].trim() : dl;
         const mSp = body.match(SPEAKER_RE);
-        if (mSp) {
+        if (mSp && isValidSpeaker(mSp[1])) {
           const sp = mSp[1].trim();
-          if (!INVALID_SPEAKERS.has(sp)) {
-            speakerCounts.set(sp, (speakerCounts.get(sp) || 0) + 1);
-          }
+          speakerCounts.set(sp, (speakerCounts.get(sp) || 0) + 1);
         }
       }
     }
 
+    let totalMentions = 0;
+    speakerCounts.forEach((v) => { totalMentions += v; });
     const orderedSpeakers = [...speakerCounts.entries()].sort((a, b) => b[1] - a[1]).map((e) => e[0]);
     const defaultProtag = orderedSpeakers[0] || "角色A";
+    const dominantProtag = Boolean(
+      orderedSpeakers.length && totalMentions > 0 &&
+      (speakerCounts.get(defaultProtag) / totalMentions) >= 0.50
+    );
+
     const roles = buildDefaultRoles(orderedSpeakers.length ? orderedSpeakers : ["角色A", "角色B"]);
     const nameToRoleId = new Map();
     roles.forEach((r) => { if (!r.is_narration) nameToRoleId.set(r.name, r.id); });
@@ -255,6 +629,7 @@ window.CSEngine = (() => {
 
     const items = [];
     let prevSceneKey = "";
+    let prevClockMin = -1;
     let prevAct = "";
 
     for (const sh of shots) {
@@ -262,8 +637,11 @@ window.CSEngine = (() => {
       const isActFirst = Boolean(sh.act && sh.act !== prevAct);
       if (sh.act) prevAct = sh.act;
 
-      const [narText, nextKey] = suggestNarration(sh.scene, prevSceneKey);
+      const [narText, narEnabled, nextKey, nextClock] = suggestNarration(
+        sh.scene, sh.beat_title || "", prevSceneKey, prevClockMin, isActFirst
+      );
       prevSceneKey = nextKey;
+      prevClockMin = nextClock;
       if (narText) {
         items.push({
           id: uid(),
@@ -275,7 +653,7 @@ window.CSEngine = (() => {
           raw_text: narText,
           polished_text: "",
           use_polished: false,
-          enabled: isActFirst,
+          enabled: narEnabled,
           scene_hint: sh.scene.slice(0, 80),
           needs_check: false,
         });
@@ -283,26 +661,28 @@ window.CSEngine = (() => {
 
       let lastSpeaker = "";
       const shotSpeakers = [];
-
       for (const dl of sh.dialogue_lines) {
         let targetShot = baseShot;
-        let body = dl.trim();
+        let body = stripMdInline(dl);
+        if (!body || isDanbooruTagText(body)) continue;
+
         const mSub = body.match(SUBNUM_RE);
         if (mSub) {
-          const subN = Number(mSub[1]);
-          if (subN >= sh.shot_start && subN <= sh.shot_end) {
-            targetShot = subN;
+          const sn = Number(mSub[1]);
+          if (sn >= sh.shot_start && sn <= sh.shot_end) {
+            targetShot = sn;
             body = mSub[2].trim();
           }
         }
 
         const mSp = body.match(SPEAKER_RE);
-        if (mSp && !INVALID_SPEAKERS.has(mSp[1].trim())) {
+        if (mSp && isValidSpeaker(mSp[1])) {
           const spName = mSp[1].trim();
+          const content = mSp[3].trim();
           lastSpeaker = spName;
           shotSpeakers.push(spName);
           const rid = ensureRole(spName);
-          for (const [txt, isInner] of extractDialogueAndInner(mSp[3].trim())) {
+          for (const [txt, isInner] of extractDialogueAndInner(content)) {
             items.push({
               id: uid(),
               shot_num: targetShot,
@@ -336,10 +716,19 @@ window.CSEngine = (() => {
               }
             }
           }
+          let needsCheck = false;
           if (!inferred) {
-            if (shotSpeakers.includes(defaultProtag)) inferred = defaultProtag;
-            else if (lastSpeaker) inferred = lastSpeaker;
-            else inferred = defaultProtag;
+            if (shotSpeakers.includes(defaultProtag)) {
+              inferred = defaultProtag;
+              needsCheck = new Set(shotSpeakers).size > 1;
+            } else if (dominantProtag) {
+              inferred = defaultProtag;
+              needsCheck = shotSpeakers.length > 0;
+            } else if (lastSpeaker) {
+              inferred = lastSpeaker;
+            } else {
+              inferred = defaultProtag;
+            }
           }
           const rid = ensureRole(inferred);
           items.push({
@@ -354,7 +743,7 @@ window.CSEngine = (() => {
             use_polished: false,
             enabled: true,
             scene_hint: sh.scene.slice(0, 80),
-            needs_check: new Set(shotSpeakers).size > 1,
+            needs_check: needsCheck,
           });
           continue;
         }
@@ -383,17 +772,27 @@ window.CSEngine = (() => {
       }
     }
 
-    // 自由剧本兜底
+    // 阶段 3 抗污染自由剧本兜底
     if (!shots.length) {
       let sIdx = 1;
+      let inCodeFence = false;
+      let lastFreeSp = defaultProtag;
       for (const rawLine of lines) {
         const line = rawLine.trim();
-        if (!line) continue;
-        const mSp = line.match(SPEAKER_RE);
-        if (mSp && !INVALID_SPEAKERS.has(mSp[1].trim())) {
+        if (line.startsWith("```")) { inCodeFence = !inCodeFence; continue; }
+        if (inCodeFence || !line || /^[#>|]/.test(line) || isHorizontalRule(line) || isMdSeparatorRow(line)) continue;
+        const isBullet = /^\s*(?:[-*+•]|\d+\.)\s+/.test(rawLine);
+        const clean = stripMdInline(line.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, ""));
+        if (!clean || isDanbooruTagText(clean) || BEAT_HEADER_RE.test(clean)) continue;
+        const mSp = clean.match(SPEAKER_RE);
+        if (mSp && isValidSpeaker(mSp[1])) {
           const spName = mSp[1].trim();
+          const content = mSp[3].trim();
+          const hasQuoteOrInner = QUOTE_PAIRS.some(([lq]) => content.includes(lq)) || INNER_RE.test(content);
+          if (isBullet && !hasQuoteOrInner) continue;
+          lastFreeSp = spName;
           const rid = ensureRole(spName);
-          for (const [txt, isInner] of extractDialogueAndInner(mSp[3])) {
+          for (const [txt, isInner] of extractDialogueAndInner(content)) {
             items.push({
               id: uid(),
               shot_num: sIdx,
@@ -409,6 +808,23 @@ window.CSEngine = (() => {
               needs_check: false,
             });
           }
+          sIdx++;
+        } else if (INNER_RE.test(clean) && !isBullet) {
+          const rid = ensureRole(lastFreeSp);
+          items.push({
+            id: uid(),
+            shot_num: sIdx,
+            role_id: rid,
+            role_name: lastFreeSp,
+            kind: "inner",
+            is_inner: true,
+            raw_text: `（${clean.match(INNER_RE)[1].trim()}）`,
+            polished_text: "",
+            use_polished: false,
+            enabled: true,
+            scene_hint: "",
+            needs_check: false,
+          });
           sIdx++;
         }
       }
