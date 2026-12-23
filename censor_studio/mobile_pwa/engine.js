@@ -56,7 +56,10 @@ window.CSEngine = (() => {
   const SPEAKER_RE = /^\s*([^\s：:「『"“”（）()|#*>`\[\]【】=\\]{1,16})(?:\s*[（(]([^）)]{1,45})[）)])?\s*[：:]\s*(.+)$/;
   const INNER_RE = /^\s*[（(](.+)[）)]\s*$/;
   const BEAT_HEADER_RE = /^\s*【([^】]{1,220})】\s*$/;
-  const SKIP_BRACKET_RE = /^\s*\[(?:过渡|拟声词|留白|无台词|无对话|纯画面|纯动作|SFX|空白)(?:[^\]]*)\]\s*$/i;
+  const SFX_BRACKET_RE = /^\s*\[(?:(?:过渡|转场)\s*[·•\-—/｜|]\s*)?(?:拟声词|音效|SFX)\s*[：:]\s*([^\]]+)\]\s*$/i;
+  const SFX_SPEAKERS = new Set(["拟声词", "音效", "sfx"]);
+  const SFX_ROLE_NAME = "拟声词";
+  const SKIP_BRACKET_RE = /^\s*\[(?:留白|无台词|无对话|纯画面|纯动作|空白|过渡)(?:[^\]]*)\]\s*$/i;
   const NARRATION_SPEAKERS = new Set([
     "旁白", "补充旁白", "画外音", "字幕", "解说", "背景", "时间", "背景/时间", "背景 / 时间",
   ]);
@@ -364,6 +367,12 @@ window.CSEngine = (() => {
     for (const sl of subLines) {
       const clean = stripMdInline(sl);
       if (!clean) continue;
+      const mSfx = clean.match(SFX_BRACKET_RE);
+      if (mSfx) {
+        const sfxTxt = stripOuterQuotes(mSfx[1].trim());
+        if (sfxTxt) dlgLines.push(`__SFX__:${sfxTxt}`);
+        continue;
+      }
       if (SKIP_BRACKET_RE.test(clean)) continue;
       const mBeat = clean.match(BEAT_HEADER_RE);
       if (mBeat) {
@@ -524,7 +533,14 @@ window.CSEngine = (() => {
       // C. 跨行延续对话
       if (currentShot) {
         const clean = stripMdInline(line);
-        if (!clean || isDanbooruTagText(clean) || SKIP_BRACKET_RE.test(clean)) continue;
+        if (!clean || isDanbooruTagText(clean)) continue;
+        const mSfx = clean.match(SFX_BRACKET_RE);
+        if (mSfx) {
+          const sfxTxt = stripOuterQuotes(mSfx[1].trim());
+          if (sfxTxt) currentShot.dialogue_lines.push(`__SFX__:${sfxTxt}`);
+          continue;
+        }
+        if (SKIP_BRACKET_RE.test(clean)) continue;
         const mBeat = clean.match(BEAT_HEADER_RE);
         if (mBeat) {
           const inner = mBeat[1].trim();
@@ -535,7 +551,11 @@ window.CSEngine = (() => {
         }
         const mSp = clean.match(SPEAKER_RE);
         if (
-          (mSp && (isValidSpeaker(mSp[1]) || NARRATION_SPEAKERS.has(mSp[1].trim()))) ||
+          (mSp && (
+            isValidSpeaker(mSp[1]) ||
+            NARRATION_SPEAKERS.has(mSp[1].trim()) ||
+            SFX_SPEAKERS.has(mSp[1].trim().toLowerCase())
+          )) ||
           INNER_RE.test(clean) ||
           SUBNUM_RE.test(clean) ||
           QUOTE_PAIRS.some(([lq]) => clean.startsWith(lq))
@@ -582,7 +602,14 @@ window.CSEngine = (() => {
       const bodyRaw = line.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, "");
       for (const sub of splitCellLines(bodyRaw)) {
         const clean = stripMdInline(sub);
-        if (!clean || isDanbooruTagText(clean) || SKIP_BRACKET_RE.test(clean)) continue;
+        if (!clean || isDanbooruTagText(clean)) continue;
+        const mSfx = clean.match(SFX_BRACKET_RE);
+        if (mSfx) {
+          const sfxTxt = stripOuterQuotes(mSfx[1].trim());
+          if (sfxTxt) currentShot.dialogue_lines.push(`__SFX__:${sfxTxt}`);
+          continue;
+        }
+        if (SKIP_BRACKET_RE.test(clean)) continue;
         const mBeat = clean.match(BEAT_HEADER_RE);
         if (mBeat) {
           const inner = mBeat[1].trim();
@@ -597,6 +624,12 @@ window.CSEngine = (() => {
         if (mSp) {
           const label = mSp[1].trim();
           const val = mSp[3].trim();
+          if (SFX_SPEAKERS.has(label.toLowerCase())) {
+            if (val && !isDanbooruTagText(val)) {
+              currentShot.dialogue_lines.push(`__SFX__:${stripOuterQuotes(val)}`);
+            }
+            continue;
+          }
           if (NARRATION_SPEAKERS.has(label)) {
             if (val && !isDanbooruTagText(val)) {
               currentShot.dialogue_lines.push(`__CAPTION__:${stripOuterQuotes(val)}`);
@@ -626,11 +659,16 @@ window.CSEngine = (() => {
     const speakerCounts = new Map();
     for (const sh of shots) {
       for (const dl of sh.dialogue_lines) {
-        if (dl.startsWith("__CAPTION__:")) continue;
+        if (dl.startsWith("__CAPTION__:") || dl.startsWith("__SFX__:")) continue;
         const mSub = dl.match(SUBNUM_RE);
         const body = mSub ? mSub[2].trim() : dl;
         const mSp = body.match(SPEAKER_RE);
-        if (mSp && isValidSpeaker(mSp[1]) && !NARRATION_SPEAKERS.has(mSp[1].trim())) {
+        if (
+          mSp &&
+          isValidSpeaker(mSp[1]) &&
+          !NARRATION_SPEAKERS.has(mSp[1].trim()) &&
+          !SFX_SPEAKERS.has(mSp[1].trim().toLowerCase())
+        ) {
           const sp = mSp[1].trim();
           speakerCounts.set(sp, (speakerCounts.get(sp) || 0) + 1);
         }
@@ -735,8 +773,52 @@ window.CSEngine = (() => {
           }
           continue;
         }
+        if (dl.startsWith("__SFX__:")) {
+          const sfxTxt = dl.slice("__SFX__:".length).trim();
+          if (sfxTxt) {
+            const rid = ensureRole(SFX_ROLE_NAME);
+            items.push({
+              id: uid(),
+              shot_num: targetShot,
+              role_id: rid,
+              role_name: SFX_ROLE_NAME,
+              kind: "dialogue",
+              is_inner: false,
+              raw_text: sfxTxt,
+              polished_text: "",
+              use_polished: false,
+              enabled: true,
+              scene_hint: sh.scene.slice(0, 80),
+              needs_check: false,
+            });
+          }
+          continue;
+        }
         let body = stripMdInline(dl);
-        if (!body || isDanbooruTagText(body) || SKIP_BRACKET_RE.test(body)) continue;
+        if (!body || isDanbooruTagText(body)) continue;
+        const mSfx = body.match(SFX_BRACKET_RE);
+        if (mSfx) {
+          const sfxTxt = stripOuterQuotes(mSfx[1].trim());
+          if (sfxTxt) {
+            const rid = ensureRole(SFX_ROLE_NAME);
+            items.push({
+              id: uid(),
+              shot_num: targetShot,
+              role_id: rid,
+              role_name: SFX_ROLE_NAME,
+              kind: "dialogue",
+              is_inner: false,
+              raw_text: sfxTxt,
+              polished_text: "",
+              use_polished: false,
+              enabled: true,
+              scene_hint: sh.scene.slice(0, 80),
+              needs_check: false,
+            });
+          }
+          continue;
+        }
+        if (SKIP_BRACKET_RE.test(body)) continue;
 
         const mSub = body.match(SUBNUM_RE);
         if (mSub) {
@@ -748,6 +830,27 @@ window.CSEngine = (() => {
         }
 
         const mSp = body.match(SPEAKER_RE);
+        if (mSp && SFX_SPEAKERS.has(mSp[1].trim().toLowerCase())) {
+          const sfxTxt = stripOuterQuotes(mSp[3].trim());
+          if (sfxTxt) {
+            const rid = ensureRole(SFX_ROLE_NAME);
+            items.push({
+              id: uid(),
+              shot_num: targetShot,
+              role_id: rid,
+              role_name: SFX_ROLE_NAME,
+              kind: "dialogue",
+              is_inner: false,
+              raw_text: sfxTxt,
+              polished_text: "",
+              use_polished: false,
+              enabled: true,
+              scene_hint: sh.scene.slice(0, 80),
+              needs_check: false,
+            });
+          }
+          continue;
+        }
         if (mSp && NARRATION_SPEAKERS.has(mSp[1].trim())) {
           const capTxt = stripOuterQuotes(mSp[3].trim());
           if (capTxt) {
@@ -875,7 +978,31 @@ window.CSEngine = (() => {
         if (inCodeFence || !line || /^[#>|]/.test(line) || isHorizontalRule(line) || isMdSeparatorRow(line)) continue;
         const isBullet = /^\s*(?:[-*+•]|\d+\.)\s+/.test(rawLine);
         const clean = stripMdInline(line.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, ""));
-        if (!clean || isDanbooruTagText(clean) || SKIP_BRACKET_RE.test(clean)) continue;
+        if (!clean || isDanbooruTagText(clean)) continue;
+        const mSfx = clean.match(SFX_BRACKET_RE);
+        if (mSfx) {
+          const sfxTxt = stripOuterQuotes(mSfx[1].trim());
+          if (sfxTxt) {
+            const rid = ensureRole(SFX_ROLE_NAME);
+            items.push({
+              id: uid(),
+              shot_num: sIdx,
+              role_id: rid,
+              role_name: SFX_ROLE_NAME,
+              kind: "dialogue",
+              is_inner: false,
+              raw_text: sfxTxt,
+              polished_text: "",
+              use_polished: false,
+              enabled: true,
+              scene_hint: "",
+              needs_check: false,
+            });
+            sIdx++;
+          }
+          continue;
+        }
+        if (SKIP_BRACKET_RE.test(clean)) continue;
         const mBeat = clean.match(BEAT_HEADER_RE);
         if (mBeat) {
           const inner = mBeat[1].trim();
@@ -899,6 +1026,28 @@ window.CSEngine = (() => {
           continue;
         }
         const mSp = clean.match(SPEAKER_RE);
+        if (mSp && SFX_SPEAKERS.has(mSp[1].trim().toLowerCase())) {
+          const sfxTxt = stripOuterQuotes(mSp[3].trim());
+          if (sfxTxt) {
+            const rid = ensureRole(SFX_ROLE_NAME);
+            items.push({
+              id: uid(),
+              shot_num: sIdx,
+              role_id: rid,
+              role_name: SFX_ROLE_NAME,
+              kind: "dialogue",
+              is_inner: false,
+              raw_text: sfxTxt,
+              polished_text: "",
+              use_polished: false,
+              enabled: true,
+              scene_hint: "",
+              needs_check: false,
+            });
+            sIdx++;
+          }
+          continue;
+        }
         if (mSp && NARRATION_SPEAKERS.has(mSp[1].trim())) {
           const capTxt = stripOuterQuotes(mSp[3].trim());
           if (capTxt) {

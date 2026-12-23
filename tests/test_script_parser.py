@@ -172,7 +172,7 @@ prompt: 1girl, magic_staff
         self.assertLessEqual(grown[2], 832)
         self.assertLessEqual(grown[3], 1216)
 
-    def test_supplemental_narration_brackets_and_sfx_skip(self):
+    def test_supplemental_narration_brackets_and_sfx_extraction(self):
         md = """
 | 镜号 | 画面内容 | 对话气泡与内心潜台词 |
 | :--- | :--- | :--- |
@@ -180,20 +180,20 @@ prompt: 1girl, magic_staff
 | **#002** | 巷口拉袜子 | 【十月的夜风很凉。伊莉雅单脚扶着砖墙，把左腿的长筒袜往上拉了两寸。】 |
 | **#003** | 酒店过场 | [过渡 · 拟声词：ずぶっ……ぐちゅ、ごほっ] |
 | **#004** | 留白转场 | [留白] |
-| **#005** | 显式旁白标签 | **补充旁白**："清晨五点半，窗外传来首班电车驶过的声响。"<br>**旁白**：路灯一盏接一盏熄灭。 |
+| **#005** | 显式旁白与拟声词 | **补充旁白**："清晨五点半，窗外传来首班电车驶过的声响。"<br>**旁白**：路灯一盏接一盏熄灭。<br>**拟声词**：ぱんっ！ぱんっ！<br>SFX：ドピュッ♡ |
 """
         res = script_parser.parse_script_local(md)
         self.assertEqual(res["shots_count"], 5)
         items = res["items"]
-        # 角色列表中只应有「伊莉雅」与内置「背景 / 时间」，不应把「补充旁白」「旁白」当普通角色
+        # 角色列表中只应有「伊莉雅」「拟声词」与内置「背景 / 时间」，主角仍为「伊莉雅」
         non_nar_roles = [r["name"] for r in res["roles"] if not r.get("is_narration")]
-        self.assertEqual(non_nar_roles, ["伊莉雅"])
+        self.assertEqual(non_nar_roles, ["伊莉雅", "拟声词"])
 
-        # [过渡 · 拟声词：...] 与 [留白] 必须完全跳过，零污染
+        # [留白] 必须跳过；拟声词应已剥离外框前缀，不含「[过渡」或「拟声词：」字样
         for it in items:
-            self.assertNotIn("过渡", it["raw_text"])
-            self.assertNotIn("拟声词", it["raw_text"])
             self.assertNotIn("留白", it["raw_text"])
+            self.assertNotIn("[过渡", it["raw_text"])
+            self.assertNotIn("拟声词：", it["raw_text"])
 
         # #001 含显式补充旁白，不应再重复插入自动「黄昏/校门口」关键词条
         shot1 = [it for it in items if it["shot_num"] == 1]
@@ -210,11 +210,19 @@ prompt: 1girl, magic_staff
         self.assertTrue(shot2[0]["enabled"])
         self.assertEqual(shot2[0]["raw_text"], "十月的夜风很凉。伊莉雅单脚扶着砖墙，把左腿的长筒袜往上拉了两寸。")
 
-        # #005 显式「补充旁白：」和「旁白：」统一归入背景 / 时间槽且默认勾选
+        # #003 拟声词自动剥去 [过渡 · 拟声词：...] 归入独立「拟声词」角色槽
+        shot3 = [it for it in items if it["shot_num"] == 3 and it["role_name"] == "拟声词"]
+        self.assertEqual(len(shot3), 1)
+        self.assertEqual(shot3[0]["raw_text"], "ずぶっ……ぐちゅ、ごほっ")
+        self.assertTrue(shot3[0]["enabled"])
+
+        # #005 显式旁白归入背景/时间，显式拟声词/SFX 归入「拟声词」
         shot5 = [it for it in items if it["shot_num"] == 5]
-        self.assertEqual([(it["kind"], it["role_id"], it["enabled"], it["raw_text"]) for it in shot5], [
-            ("narration", script_parser.NARRATION_ROLE_ID, True, "清晨五点半，窗外传来首班电车驶过的声响。"),
-            ("narration", script_parser.NARRATION_ROLE_ID, True, "路灯一盏接一盏熄灭。"),
+        self.assertEqual([(it["role_name"], it["kind"], it["enabled"], it["raw_text"]) for it in shot5], [
+            ("背景 / 时间", "narration", True, "清晨五点半，窗外传来首班电车驶过的声响。"),
+            ("背景 / 时间", "narration", True, "路灯一盏接一盏熄灭。"),
+            ("拟声词", "dialogue", True, "ぱんっ！ぱんっ！"),
+            ("拟声词", "dialogue", True, "ドピュッ♡"),
         ])
 
     def test_structural_beat_headers_not_misclassified_as_captions(self):

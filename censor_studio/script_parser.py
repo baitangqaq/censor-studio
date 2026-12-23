@@ -82,9 +82,19 @@ _PURE_INNER_RE = re.compile(r"^\s*[（(](.+)[）)]\s*$")
 # 剧情节点标头 / 补充旁白行：【...】
 _BEAT_HEADER_RE = re.compile(r"^\s*【([^】]{1,220})】\s*$")
 
-# 纯过渡/拟声词/留白占位标记（不作为台词抽取），如 [过渡 · 拟声词：...] / [留白] / [无台词]
+# 拟声词/音效方括号行：提取干净拟声词本体（如 [过渡 · 拟声词：ずぶっ……] / [拟声词：ぱんっ！] / [SFX：...]）
+_SFX_BRACKET_RE = re.compile(
+    r"^\s*\[(?:(?:过渡|转场)\s*[·•\-—/｜|]\s*)?(?:拟声词|音效|SFX)\s*[：:]\s*([^\]]+)\]\s*$",
+    re.IGNORECASE,
+)
+
+# 显式拟声词说话人名称（统一归入独立「拟声词」角色槽，不计入主角统计）
+_SFX_SPEAKERS = {"拟声词", "音效", "sfx"}
+SFX_ROLE_NAME = "拟声词"
+
+# 纯留白/无台词占位标记（不含实际拟声词文本，不作为台词抽取），如 [留白] / [无台词] / [纯画面]
 _SKIP_BRACKET_RE = re.compile(
-    r"^\s*\[(?:过渡|拟声词|留白|无台词|无对话|纯画面|纯动作|SFX|空白)(?:[^\]]*)\]\s*$",
+    r"^\s*\[(?:留白|无台词|无对话|纯画面|纯动作|空白|过渡)(?:[^\]]*)\]\s*$",
     re.IGNORECASE,
 )
 
@@ -521,6 +531,12 @@ def _extract_beat_and_dialogue_lines(raw_cell: str) -> tuple[str, list[str]]:
         clean = _strip_md_inline(sl)
         if not clean:
             continue
+        m_sfx = _SFX_BRACKET_RE.match(clean)
+        if m_sfx:
+            sfx_txt = _strip_outer_quotes(m_sfx.group(1).strip())
+            if sfx_txt:
+                dlg_lines.append(f"__SFX__:{sfx_txt}")
+            continue
         if _SKIP_BRACKET_RE.match(clean):
             continue
         m_beat = _BEAT_HEADER_RE.match(clean)
@@ -692,7 +708,15 @@ def _extract_table_shots(lines: list[str]) -> list[dict[str, Any]]:
         # ---------------- C. 跨行延续对话 ----------------
         if current_shot is not None:
             clean = _strip_md_inline(line)
-            if not clean or _is_danbooru_tag_text(clean) or _SKIP_BRACKET_RE.match(clean):
+            if not clean or _is_danbooru_tag_text(clean):
+                continue
+            m_sfx = _SFX_BRACKET_RE.match(clean)
+            if m_sfx:
+                sfx_txt = _strip_outer_quotes(m_sfx.group(1).strip())
+                if sfx_txt:
+                    current_shot["dialogue_lines"].append(f"__SFX__:{sfx_txt}")
+                continue
+            if _SKIP_BRACKET_RE.match(clean):
                 continue
             m_beat = _BEAT_HEADER_RE.match(clean)
             if m_beat:
@@ -702,7 +726,11 @@ def _extract_table_shots(lines: list[str]) -> list[dict[str, Any]]:
                 continue
             m_sp = _SPEAKER_RE.match(clean)
             if (
-                (m_sp and (_is_valid_speaker(m_sp.group(1)) or m_sp.group(1).strip() in _NARRATION_SPEAKERS))
+                (m_sp and (
+                    _is_valid_speaker(m_sp.group(1))
+                    or m_sp.group(1).strip() in _NARRATION_SPEAKERS
+                    or m_sp.group(1).strip().lower() in _SFX_SPEAKERS
+                ))
                 or _PURE_INNER_RE.match(clean)
                 or _SUBNUM_RE.match(clean)
                 or any(clean.startswith(lq) for lq, _ in _QUOTE_PAIRS)
@@ -757,7 +785,15 @@ def _extract_block_shots(lines: list[str]) -> list[dict[str, Any]]:
         body_raw = re.sub(r"^\s*(?:[-*+•]|\d+\.)\s+", "", line)
         for sub in _split_cell_lines(body_raw):
             clean = _strip_md_inline(sub)
-            if not clean or _is_danbooru_tag_text(clean) or _SKIP_BRACKET_RE.match(clean):
+            if not clean or _is_danbooru_tag_text(clean):
+                continue
+            m_sfx = _SFX_BRACKET_RE.match(clean)
+            if m_sfx:
+                sfx_txt = _strip_outer_quotes(m_sfx.group(1).strip())
+                if sfx_txt:
+                    current_shot["dialogue_lines"].append(f"__SFX__:{sfx_txt}")
+                continue
+            if _SKIP_BRACKET_RE.match(clean):
                 continue
             m_beat = _BEAT_HEADER_RE.match(clean)
             if m_beat:
@@ -771,6 +807,10 @@ def _extract_block_shots(lines: list[str]) -> list[dict[str, Any]]:
             if m_sp:
                 label = m_sp.group(1).strip()
                 val = m_sp.group(3).strip()
+                if label.lower() in _SFX_SPEAKERS:
+                    if val and not _is_danbooru_tag_text(val):
+                        current_shot["dialogue_lines"].append(f"__SFX__:{_strip_outer_quotes(val)}")
+                    continue
                 if label in _NARRATION_SPEAKERS:
                     if val and not _is_danbooru_tag_text(val):
                         current_shot["dialogue_lines"].append(f"__CAPTION__:{_strip_outer_quotes(val)}")
@@ -806,12 +846,17 @@ def parse_script_local(raw_text: str, default_font: str = "", default_size: int 
     speaker_counter: Counter[str] = Counter()
     for sh in shots:
         for dl in sh["dialogue_lines"]:
-            if dl.startswith("__CAPTION__:"):
+            if dl.startswith("__CAPTION__:") or dl.startswith("__SFX__:"):
                 continue
             m_sub = _SUBNUM_RE.match(dl)
             body = m_sub.group(2).strip() if m_sub else dl
             m_sp = _SPEAKER_RE.match(body)
-            if m_sp and _is_valid_speaker(m_sp.group(1)) and m_sp.group(1).strip() not in _NARRATION_SPEAKERS:
+            if (
+                m_sp
+                and _is_valid_speaker(m_sp.group(1))
+                and m_sp.group(1).strip() not in _NARRATION_SPEAKERS
+                and m_sp.group(1).strip().lower() not in _SFX_SPEAKERS
+            ):
                 speaker_counter[m_sp.group(1).strip()] += 1
 
     total_mentions = sum(speaker_counter.values())
@@ -916,8 +961,52 @@ def parse_script_local(raw_text: str, default_font: str = "", default_size: int 
                     })
                 continue
 
+            if dl.startswith("__SFX__:"):
+                sfx_txt = dl[len("__SFX__:"):].strip()
+                if sfx_txt:
+                    rid = ensure_role(SFX_ROLE_NAME)
+                    items.append({
+                        "id": uuid.uuid4().hex[:10],
+                        "shot_num": target_shot,
+                        "image_index": max(0, target_shot - 1),
+                        "role_id": rid,
+                        "role_name": SFX_ROLE_NAME,
+                        "kind": "dialogue",
+                        "is_inner": False,
+                        "raw_text": sfx_txt,
+                        "polished_text": "",
+                        "use_polished": False,
+                        "enabled": True,
+                        "scene_hint": sh["scene"][:80],
+                        "needs_check": False,
+                    })
+                continue
+
             body = _strip_md_inline(dl)
-            if not body or _is_danbooru_tag_text(body) or _SKIP_BRACKET_RE.match(body):
+            if not body or _is_danbooru_tag_text(body):
+                continue
+            m_sfx = _SFX_BRACKET_RE.match(body)
+            if m_sfx:
+                sfx_txt = _strip_outer_quotes(m_sfx.group(1).strip())
+                if sfx_txt:
+                    rid = ensure_role(SFX_ROLE_NAME)
+                    items.append({
+                        "id": uuid.uuid4().hex[:10],
+                        "shot_num": target_shot,
+                        "image_index": max(0, target_shot - 1),
+                        "role_id": rid,
+                        "role_name": SFX_ROLE_NAME,
+                        "kind": "dialogue",
+                        "is_inner": False,
+                        "raw_text": sfx_txt,
+                        "polished_text": "",
+                        "use_polished": False,
+                        "enabled": True,
+                        "scene_hint": sh["scene"][:80],
+                        "needs_check": False,
+                    })
+                continue
+            if _SKIP_BRACKET_RE.match(body):
                 continue
 
             # 处理合并镜里的单镜编号，例如 "32：「……」"
@@ -930,6 +1019,26 @@ def parse_script_local(raw_text: str, default_font: str = "", default_size: int 
 
             # 尝试匹配 "角色名（神态）：内容"
             m_sp = _SPEAKER_RE.match(body)
+            if m_sp and m_sp.group(1).strip().lower() in _SFX_SPEAKERS:
+                sfx_txt = _strip_outer_quotes(m_sp.group(3).strip())
+                if sfx_txt:
+                    rid = ensure_role(SFX_ROLE_NAME)
+                    items.append({
+                        "id": uuid.uuid4().hex[:10],
+                        "shot_num": target_shot,
+                        "image_index": max(0, target_shot - 1),
+                        "role_id": rid,
+                        "role_name": SFX_ROLE_NAME,
+                        "kind": "dialogue",
+                        "is_inner": False,
+                        "raw_text": sfx_txt,
+                        "polished_text": "",
+                        "use_polished": False,
+                        "enabled": True,
+                        "scene_hint": sh["scene"][:80],
+                        "needs_check": False,
+                    })
+                continue
             if m_sp and m_sp.group(1).strip() in _NARRATION_SPEAKERS:
                 cap_txt = _strip_outer_quotes(m_sp.group(3).strip())
                 if cap_txt:
@@ -1066,7 +1175,31 @@ def parse_script_local(raw_text: str, default_font: str = "", default_size: int 
                 continue
             is_bullet = bool(re.match(r"^\s*(?:[-*+•]|\d+\.)\s+", raw_line))
             clean = _strip_md_inline(re.sub(r"^\s*(?:[-*+•]|\d+\.)\s+", "", line))
-            if not clean or _is_danbooru_tag_text(clean) or _SKIP_BRACKET_RE.match(clean):
+            if not clean or _is_danbooru_tag_text(clean):
+                continue
+            m_sfx = _SFX_BRACKET_RE.match(clean)
+            if m_sfx:
+                sfx_txt = _strip_outer_quotes(m_sfx.group(1).strip())
+                if sfx_txt:
+                    rid = ensure_role(SFX_ROLE_NAME)
+                    items.append({
+                        "id": uuid.uuid4().hex[:10],
+                        "shot_num": shot_idx,
+                        "image_index": shot_idx - 1,
+                        "role_id": rid,
+                        "role_name": SFX_ROLE_NAME,
+                        "kind": "dialogue",
+                        "is_inner": False,
+                        "raw_text": sfx_txt,
+                        "polished_text": "",
+                        "use_polished": False,
+                        "enabled": True,
+                        "scene_hint": "",
+                        "needs_check": False,
+                    })
+                    shot_idx += 1
+                continue
+            if _SKIP_BRACKET_RE.match(clean):
                 continue
             m_beat = _BEAT_HEADER_RE.match(clean)
             if m_beat:
@@ -1091,6 +1224,27 @@ def parse_script_local(raw_text: str, default_font: str = "", default_size: int 
                 continue
 
             m_sp = _SPEAKER_RE.match(clean)
+            if m_sp and m_sp.group(1).strip().lower() in _SFX_SPEAKERS:
+                sfx_txt = _strip_outer_quotes(m_sp.group(3).strip())
+                if sfx_txt:
+                    rid = ensure_role(SFX_ROLE_NAME)
+                    items.append({
+                        "id": uuid.uuid4().hex[:10],
+                        "shot_num": shot_idx,
+                        "image_index": shot_idx - 1,
+                        "role_id": rid,
+                        "role_name": SFX_ROLE_NAME,
+                        "kind": "dialogue",
+                        "is_inner": False,
+                        "raw_text": sfx_txt,
+                        "polished_text": "",
+                        "use_polished": False,
+                        "enabled": True,
+                        "scene_hint": "",
+                        "needs_check": False,
+                    })
+                    shot_idx += 1
+                continue
             if m_sp and m_sp.group(1).strip() in _NARRATION_SPEAKERS:
                 cap_txt = _strip_outer_quotes(m_sp.group(3).strip())
                 if cap_txt:
