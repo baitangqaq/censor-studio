@@ -172,6 +172,67 @@ prompt: 1girl, magic_staff
         self.assertLessEqual(grown[2], 832)
         self.assertLessEqual(grown[3], 1216)
 
+    def test_supplemental_narration_brackets_and_sfx_skip(self):
+        md = """
+| 镜号 | 画面内容 | 对话气泡与内心潜台词 |
+| :--- | :--- | :--- |
+| **#001** | 校门口黄昏 | 【翻盖手机屏幕显示晚上八点三十分，通知栏里挂着两通“哥哥”的未接来电。】<br>**伊莉雅**："糟糕，要赶不上末班车了……" |
+| **#002** | 巷口拉袜子 | 【十月的夜风很凉。伊莉雅单脚扶着砖墙，把左腿的长筒袜往上拉了两寸。】 |
+| **#003** | 酒店过场 | [过渡 · 拟声词：ずぶっ……ぐちゅ、ごほっ] |
+| **#004** | 留白转场 | [留白] |
+| **#005** | 显式旁白标签 | **补充旁白**："清晨五点半，窗外传来首班电车驶过的声响。"<br>**旁白**：路灯一盏接一盏熄灭。 |
+"""
+        res = script_parser.parse_script_local(md)
+        self.assertEqual(res["shots_count"], 5)
+        items = res["items"]
+        # 角色列表中只应有「伊莉雅」与内置「背景 / 时间」，不应把「补充旁白」「旁白」当普通角色
+        non_nar_roles = [r["name"] for r in res["roles"] if not r.get("is_narration")]
+        self.assertEqual(non_nar_roles, ["伊莉雅"])
+
+        # [过渡 · 拟声词：...] 与 [留白] 必须完全跳过，零污染
+        for it in items:
+            self.assertNotIn("过渡", it["raw_text"])
+            self.assertNotIn("拟声词", it["raw_text"])
+            self.assertNotIn("留白", it["raw_text"])
+
+        # #001 含显式补充旁白，不应再重复插入自动「黄昏/校门口」关键词条
+        shot1 = [it for it in items if it["shot_num"] == 1]
+        self.assertEqual([(it["kind"], it["role_id"], it["enabled"], it["raw_text"]) for it in shot1], [
+            ("narration", script_parser.NARRATION_ROLE_ID, True, "翻盖手机屏幕显示晚上八点三十分，通知栏里挂着两通“哥哥”的未接来电。"),
+            ("dialogue", "role_1", True, "糟糕，要赶不上末班车了……"),
+        ])
+
+        # #002 纯补充旁白镜
+        shot2 = [it for it in items if it["shot_num"] == 2]
+        self.assertEqual(len(shot2), 1)
+        self.assertEqual(shot2[0]["kind"], "narration")
+        self.assertEqual(shot2[0]["role_id"], script_parser.NARRATION_ROLE_ID)
+        self.assertTrue(shot2[0]["enabled"])
+        self.assertEqual(shot2[0]["raw_text"], "十月的夜风很凉。伊莉雅单脚扶着砖墙，把左腿的长筒袜往上拉了两寸。")
+
+        # #005 显式「补充旁白：」和「旁白：」统一归入背景 / 时间槽且默认勾选
+        shot5 = [it for it in items if it["shot_num"] == 5]
+        self.assertEqual([(it["kind"], it["role_id"], it["enabled"], it["raw_text"]) for it in shot5], [
+            ("narration", script_parser.NARRATION_ROLE_ID, True, "清晨五点半，窗外传来首班电车驶过的声响。"),
+            ("narration", script_parser.NARRATION_ROLE_ID, True, "路灯一盏接一盏熄灭。"),
+        ])
+
+    def test_structural_beat_headers_not_misclassified_as_captions(self):
+        md = """
+| 单元 | 画面 | 配文 |
+| :--- | :--- | :--- |
+| **S001** | 王座厅 | **【王座台阶押跪对峙】**<br>**女皇**："退下。" |
+| **S002** | 兵营 | **【19:00 新兵破防口爆，女皇温柔舔净】**<br>**女皇**："别怕。" |
+| **S003** | 实验室 | **【融合度：100% MAX！｜终局回环呼应 #001】**<br>**博士**："记录完成。" |
+| **S004** | 酒店 | **【高张力：门外脚步逼近】**<br>**女主**："嘘……" |
+"""
+        res = script_parser.parse_script_local(md)
+        enabled_nars = [it["raw_text"] for it in res["items"] if it["kind"] == "narration" and it["enabled"]]
+        # S002 为时钟节拍头（19:00），只应生成精简时钟转场条而非整句结构标头；其他 3 条结构标头均不得误作补充旁白
+        for bad in ("王座台阶押跪对峙", "融合度", "高张力", "终局回环"):
+            self.assertFalse(any(bad in t for t in enabled_nars), f"误把结构标头 {bad} 识别为补充旁白: {enabled_nars}")
+        self.assertTrue(any(t.startswith("19:00") for t in enabled_nars))
+
 
 if __name__ == "__main__":
     unittest.main()

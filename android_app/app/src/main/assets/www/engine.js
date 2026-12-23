@@ -55,7 +55,12 @@ window.CSEngine = (() => {
   const SUBNUM_RE = /^\s*#?(\d{1,4})\s*[：:]\s*(.+)$/;
   const SPEAKER_RE = /^\s*([^\s：:「『"“”（）()|#*>`\[\]【】=\\]{1,16})(?:\s*[（(]([^）)]{1,45})[）)])?\s*[：:]\s*(.+)$/;
   const INNER_RE = /^\s*[（(](.+)[）)]\s*$/;
-  const BEAT_HEADER_RE = /^\s*【([^】]{1,140})】\s*$/;
+  const BEAT_HEADER_RE = /^\s*【([^】]{1,220})】\s*$/;
+  const SKIP_BRACKET_RE = /^\s*\[(?:过渡|拟声词|留白|无台词|无对话|纯画面|纯动作|SFX|空白)(?:[^\]]*)\]\s*$/i;
+  const NARRATION_SPEAKERS = new Set([
+    "旁白", "补充旁白", "画外音", "字幕", "解说", "背景", "时间", "背景/时间", "背景 / 时间",
+  ]);
+  const STRUCTURAL_BEAT_PREFIX_RE = /^(?:融合度[：:]|高张力[：:]|第[一二三四五六七八九十0-9]+[幕章回节][终始]?[：:]|写字\s*\d|终局|呼应\s*#|时间轴|转场[：:]|旁白提示[：:]|注[：:])/;
   const BEAT_CLOCK_RE = /^(\d{1,2}:\d{2})\s+([^·•｜|（(]+)/;
   const NON_DIALOGUE_FIELD_RE = /^(?:画面|镜头|场景|视角|构图|服装|服装基准|表情|动作|细节|提示词|正面提示词|负面提示词|标签|反推|光影|备注|注|说明|提示|主角|女主|男主|对手|对手设定|常服|校服|魔法少女装|变身后|数据基准|核心设定|篇幅结构|篇幅分配|分镜结构|时间流弧线|去说明文校准|本版台词核心升级|严格遵守要求|融合度|tags?|prompts?|negative|scene|shot|note)s?$/i;
   const DIALOGUE_FIELD_RE = /^(?:台词|对话|对白|配文|气泡|潜台词|独白|内心|内心独白|心理独白|旁白|dialogue|script|text)$/i;
@@ -337,6 +342,21 @@ window.CSEngine = (() => {
     return [key, isActFirst, key, prevClockMin];
   }
 
+  function isCaptionNarrationBracket(rawLine, inner) {
+    const s = String(rawLine || "").trim();
+    const isBold = (s.startsWith("**") && s.endsWith("**")) || (s.startsWith("__") && s.endsWith("__"));
+    const text = String(inner || "").trim();
+    if (!text) return false;
+    if (STRUCTURAL_BEAT_PREFIX_RE.test(text)) return false;
+    if (["➔", "→", "｜", ".jpg", ".png", ".webp", "CG", "POV"].some((tok) => text.includes(tok))) return false;
+    if (/#\d{2,}/.test(text)) return false;
+    const hasSentenceEnd = ["。", "！", "？", "……"].some((p) => text.includes(p));
+    if (BEAT_CLOCK_RE.test(text) && !hasSentenceEnd) return false;
+    if (hasSentenceEnd) return true;
+    if (!isBold && (text.includes("，") || !text.includes("·"))) return true;
+    return false;
+  }
+
   function extractBeatAndDialogueLines(rawCell) {
     const subLines = splitCellLines(rawCell);
     const beatParts = [];
@@ -344,9 +364,15 @@ window.CSEngine = (() => {
     for (const sl of subLines) {
       const clean = stripMdInline(sl);
       if (!clean) continue;
+      if (SKIP_BRACKET_RE.test(clean)) continue;
       const mBeat = clean.match(BEAT_HEADER_RE);
       if (mBeat) {
-        beatParts.push(mBeat[1].trim());
+        const inner = mBeat[1].trim();
+        if (isCaptionNarrationBracket(sl, inner)) {
+          dlgLines.push(`__CAPTION__:${inner}`);
+        } else {
+          beatParts.push(inner);
+        }
         continue;
       }
       if (isDanbooruTagText(clean)) continue;
@@ -498,10 +524,18 @@ window.CSEngine = (() => {
       // C. 跨行延续对话
       if (currentShot) {
         const clean = stripMdInline(line);
-        if (!clean || isDanbooruTagText(clean)) continue;
+        if (!clean || isDanbooruTagText(clean) || SKIP_BRACKET_RE.test(clean)) continue;
+        const mBeat = clean.match(BEAT_HEADER_RE);
+        if (mBeat) {
+          const inner = mBeat[1].trim();
+          if (isCaptionNarrationBracket(line, inner)) {
+            currentShot.dialogue_lines.push(`__CAPTION__:${inner}`);
+          }
+          continue;
+        }
         const mSp = clean.match(SPEAKER_RE);
         if (
-          (mSp && isValidSpeaker(mSp[1])) ||
+          (mSp && (isValidSpeaker(mSp[1]) || NARRATION_SPEAKERS.has(mSp[1].trim()))) ||
           INNER_RE.test(clean) ||
           SUBNUM_RE.test(clean) ||
           QUOTE_PAIRS.some(([lq]) => clean.startsWith(lq))
@@ -548,16 +582,27 @@ window.CSEngine = (() => {
       const bodyRaw = line.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, "");
       for (const sub of splitCellLines(bodyRaw)) {
         const clean = stripMdInline(sub);
-        if (!clean || isDanbooruTagText(clean)) continue;
+        if (!clean || isDanbooruTagText(clean) || SKIP_BRACKET_RE.test(clean)) continue;
         const mBeat = clean.match(BEAT_HEADER_RE);
         if (mBeat) {
-          if (!currentShot.beat_title) currentShot.beat_title = mBeat[1].trim();
+          const inner = mBeat[1].trim();
+          if (isCaptionNarrationBracket(sub, inner)) {
+            currentShot.dialogue_lines.push(`__CAPTION__:${inner}`);
+          } else if (!currentShot.beat_title) {
+            currentShot.beat_title = inner;
+          }
           continue;
         }
         const mSp = clean.match(SPEAKER_RE);
         if (mSp) {
           const label = mSp[1].trim();
           const val = mSp[3].trim();
+          if (NARRATION_SPEAKERS.has(label)) {
+            if (val && !isDanbooruTagText(val)) {
+              currentShot.dialogue_lines.push(`__CAPTION__:${stripOuterQuotes(val)}`);
+            }
+            continue;
+          }
           if (DIALOGUE_FIELD_RE.test(label)) {
             if (val && !isDanbooruTagText(val)) currentShot.dialogue_lines.push(val);
             continue;
@@ -581,10 +626,11 @@ window.CSEngine = (() => {
     const speakerCounts = new Map();
     for (const sh of shots) {
       for (const dl of sh.dialogue_lines) {
+        if (dl.startsWith("__CAPTION__:")) continue;
         const mSub = dl.match(SUBNUM_RE);
         const body = mSub ? mSub[2].trim() : dl;
         const mSp = body.match(SPEAKER_RE);
-        if (mSp && isValidSpeaker(mSp[1])) {
+        if (mSp && isValidSpeaker(mSp[1]) && !NARRATION_SPEAKERS.has(mSp[1].trim())) {
           const sp = mSp[1].trim();
           speakerCounts.set(sp, (speakerCounts.get(sp) || 0) + 1);
         }
@@ -637,12 +683,18 @@ window.CSEngine = (() => {
       const isActFirst = Boolean(sh.act && sh.act !== prevAct);
       if (sh.act) prevAct = sh.act;
 
+      const hasExplicitCaption = sh.dialogue_lines.some((dl) => {
+        if (dl.startsWith("__CAPTION__:")) return true;
+        const mSp = dl.match(SPEAKER_RE);
+        return Boolean(mSp && NARRATION_SPEAKERS.has(mSp[1].trim()));
+      });
+
       const [narText, narEnabled, nextKey, nextClock] = suggestNarration(
         sh.scene, sh.beat_title || "", prevSceneKey, prevClockMin, isActFirst
       );
       prevSceneKey = nextKey;
       prevClockMin = nextClock;
-      if (narText) {
+      if (narText && !hasExplicitCaption) {
         items.push({
           id: uid(),
           shot_num: baseShot,
@@ -663,8 +715,28 @@ window.CSEngine = (() => {
       const shotSpeakers = [];
       for (const dl of sh.dialogue_lines) {
         let targetShot = baseShot;
+        if (dl.startsWith("__CAPTION__:")) {
+          const capTxt = dl.slice("__CAPTION__:".length).trim();
+          if (capTxt) {
+            items.push({
+              id: uid(),
+              shot_num: targetShot,
+              role_id: NARRATION_ROLE_ID,
+              role_name: "背景 / 时间",
+              kind: "narration",
+              is_inner: false,
+              raw_text: capTxt,
+              polished_text: "",
+              use_polished: false,
+              enabled: true,
+              scene_hint: sh.scene.slice(0, 80),
+              needs_check: false,
+            });
+          }
+          continue;
+        }
         let body = stripMdInline(dl);
-        if (!body || isDanbooruTagText(body)) continue;
+        if (!body || isDanbooruTagText(body) || SKIP_BRACKET_RE.test(body)) continue;
 
         const mSub = body.match(SUBNUM_RE);
         if (mSub) {
@@ -676,6 +748,26 @@ window.CSEngine = (() => {
         }
 
         const mSp = body.match(SPEAKER_RE);
+        if (mSp && NARRATION_SPEAKERS.has(mSp[1].trim())) {
+          const capTxt = stripOuterQuotes(mSp[3].trim());
+          if (capTxt) {
+            items.push({
+              id: uid(),
+              shot_num: targetShot,
+              role_id: NARRATION_ROLE_ID,
+              role_name: "背景 / 时间",
+              kind: "narration",
+              is_inner: false,
+              raw_text: capTxt,
+              polished_text: "",
+              use_polished: false,
+              enabled: true,
+              scene_hint: sh.scene.slice(0, 80),
+              needs_check: false,
+            });
+          }
+          continue;
+        }
         if (mSp && isValidSpeaker(mSp[1])) {
           const spName = mSp[1].trim();
           const content = mSp[3].trim();
@@ -783,8 +875,51 @@ window.CSEngine = (() => {
         if (inCodeFence || !line || /^[#>|]/.test(line) || isHorizontalRule(line) || isMdSeparatorRow(line)) continue;
         const isBullet = /^\s*(?:[-*+•]|\d+\.)\s+/.test(rawLine);
         const clean = stripMdInline(line.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, ""));
-        if (!clean || isDanbooruTagText(clean) || BEAT_HEADER_RE.test(clean)) continue;
+        if (!clean || isDanbooruTagText(clean) || SKIP_BRACKET_RE.test(clean)) continue;
+        const mBeat = clean.match(BEAT_HEADER_RE);
+        if (mBeat) {
+          const inner = mBeat[1].trim();
+          if (isCaptionNarrationBracket(line, inner)) {
+            items.push({
+              id: uid(),
+              shot_num: sIdx,
+              role_id: NARRATION_ROLE_ID,
+              role_name: "背景 / 时间",
+              kind: "narration",
+              is_inner: false,
+              raw_text: inner,
+              polished_text: "",
+              use_polished: false,
+              enabled: true,
+              scene_hint: "",
+              needs_check: false,
+            });
+            sIdx++;
+          }
+          continue;
+        }
         const mSp = clean.match(SPEAKER_RE);
+        if (mSp && NARRATION_SPEAKERS.has(mSp[1].trim())) {
+          const capTxt = stripOuterQuotes(mSp[3].trim());
+          if (capTxt) {
+            items.push({
+              id: uid(),
+              shot_num: sIdx,
+              role_id: NARRATION_ROLE_ID,
+              role_name: "背景 / 时间",
+              kind: "narration",
+              is_inner: false,
+              raw_text: capTxt,
+              polished_text: "",
+              use_polished: false,
+              enabled: true,
+              scene_hint: "",
+              needs_check: false,
+            });
+            sIdx++;
+          }
+          continue;
+        }
         if (mSp && isValidSpeaker(mSp[1])) {
           const spName = mSp[1].trim();
           const content = mSp[3].trim();

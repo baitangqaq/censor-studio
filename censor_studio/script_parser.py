@@ -79,8 +79,23 @@ _SPEAKER_RE = re.compile(
 # 独立心理独白行：（……）
 _PURE_INNER_RE = re.compile(r"^\s*[（(](.+)[）)]\s*$")
 
-# 剧情节点标头行：【王座台阶押跪对峙】 / 【07:30 清晨早市开张】
-_BEAT_HEADER_RE = re.compile(r"^\s*【([^】]{1,140})】\s*$")
+# 剧情节点标头 / 补充旁白行：【...】
+_BEAT_HEADER_RE = re.compile(r"^\s*【([^】]{1,220})】\s*$")
+
+# 纯过渡/拟声词/留白占位标记（不作为台词抽取），如 [过渡 · 拟声词：...] / [留白] / [无台词]
+_SKIP_BRACKET_RE = re.compile(
+    r"^\s*\[(?:过渡|拟声词|留白|无台词|无对话|纯画面|纯动作|SFX|空白)(?:[^\]]*)\]\s*$",
+    re.IGNORECASE,
+)
+
+# 显式旁白说话人名称（统一归入「背景 / 时间」第三色旁白槽）
+_NARRATION_SPEAKERS = {"旁白", "补充旁白", "画外音", "字幕", "解说", "背景", "时间", "背景/时间", "背景 / 时间"}
+
+# 结构性节点标头特征（仅作分镜索引/提示，不作为嵌字旁白）
+_STRUCTURAL_BEAT_PREFIX_RE = re.compile(
+    r"^(?:融合度[：:]|高张力[：:]|第[一二三四五六七八九十0-9]+[幕章回节][终始]?[：:]|"
+    r"写字\s*\d|终局|呼应\s*#|时间轴|转场[：:]|旁白提示[：:]|注[：:])"
+)
 
 # 节点标头内时钟时间：07:30 清晨早市开张
 _BEAT_CLOCK_RE = re.compile(r"^(\d{1,2}:\d{2})\s+([^·•｜|（(]+)")
@@ -465,8 +480,40 @@ def build_default_roles(role_names: list[str], default_font: str = "", default_s
     return roles
 
 
+def _is_caption_narration_bracket(raw_line: str, inner: str) -> bool:
+    """区分单元格里的【...】是「画面补充旁白（需嵌字）」还是「分镜结构节点标头（仅作提示）」。"""
+    s = raw_line.strip()
+    is_bold = (s.startswith("**") and s.endswith("**")) or (s.startswith("__") and s.endswith("__"))
+    text = inner.strip()
+    if not text:
+        return False
+    # 明确的结构性节点标头特征：融合度、高张力、写字1/2、箭头、分隔符、文件名、CG/POV 等
+    if _STRUCTURAL_BEAT_PREFIX_RE.match(text):
+        return False
+    if any(tok in text for tok in ("➔", "→", "｜", ".jpg", ".png", ".webp", "CG", "POV")):
+        return False
+    if re.search(r"#\d{2,}", text):
+        return False
+    # 时钟节点标头（如「07:30 清晨早市开张 · ...」）无完整句末标点时归为结构节点（走时钟转场建议）
+    if _BEAT_CLOCK_RE.match(text) and not any(p in text for p in ("。", "！", "？", "……")):
+        return False
+    # 含完整句子标点（句号/叹号/问号/省略号）或未加粗的叙述句 -> 视为画面补充旁白！
+    has_sentence_end = any(p in text for p in ("。", "！", "？", "……"))
+    if has_sentence_end:
+        return True
+    if not is_bold:
+        # 非加粗【...】若不含结构分隔符「·」或含逗号，视为补充旁白
+        if "，" in text or "·" not in text:
+            return True
+    return False
+
+
 def _extract_beat_and_dialogue_lines(raw_cell: str) -> tuple[str, list[str]]:
-    """拆开单元格多行内容，把纯【剧情节点/时间/融合度标头】分离为 beat_title，不混入台词。"""
+    """拆开单元格多行内容：
+    - 结构性节点标头（如 **【王座台阶押跪对峙】**）分离为 beat_title；
+    - 画面补充旁白（如 【翻盖手机屏幕显示……】）保留为显式旁白行（__CAPTION__:...）；
+    - 过渡/拟声词占位（如 [过渡 · 拟声词：...]）与纯 Danbooru Tags 自动跳过。
+    """
     sub_lines = _split_cell_lines(raw_cell)
     beat_parts: list[str] = []
     dlg_lines: list[str] = []
@@ -474,9 +521,15 @@ def _extract_beat_and_dialogue_lines(raw_cell: str) -> tuple[str, list[str]]:
         clean = _strip_md_inline(sl)
         if not clean:
             continue
+        if _SKIP_BRACKET_RE.match(clean):
+            continue
         m_beat = _BEAT_HEADER_RE.match(clean)
         if m_beat:
-            beat_parts.append(m_beat.group(1).strip())
+            inner = m_beat.group(1).strip()
+            if _is_caption_narration_bracket(sl, inner):
+                dlg_lines.append(f"__CAPTION__:{inner}")
+            else:
+                beat_parts.append(inner)
             continue
         # 若整行是纯粹的 Danbooru Tags，直接忽略
         if _is_danbooru_tag_text(clean):
@@ -639,11 +692,17 @@ def _extract_table_shots(lines: list[str]) -> list[dict[str, Any]]:
         # ---------------- C. 跨行延续对话 ----------------
         if current_shot is not None:
             clean = _strip_md_inline(line)
-            if not clean or _is_danbooru_tag_text(clean):
+            if not clean or _is_danbooru_tag_text(clean) or _SKIP_BRACKET_RE.match(clean):
+                continue
+            m_beat = _BEAT_HEADER_RE.match(clean)
+            if m_beat:
+                inner = m_beat.group(1).strip()
+                if _is_caption_narration_bracket(line, inner):
+                    current_shot["dialogue_lines"].append(f"__CAPTION__:{inner}")
                 continue
             m_sp = _SPEAKER_RE.match(clean)
             if (
-                (m_sp and _is_valid_speaker(m_sp.group(1)))
+                (m_sp and (_is_valid_speaker(m_sp.group(1)) or m_sp.group(1).strip() in _NARRATION_SPEAKERS))
                 or _PURE_INNER_RE.match(clean)
                 or _SUBNUM_RE.match(clean)
                 or any(clean.startswith(lq) for lq, _ in _QUOTE_PAIRS)
@@ -698,17 +757,24 @@ def _extract_block_shots(lines: list[str]) -> list[dict[str, Any]]:
         body_raw = re.sub(r"^\s*(?:[-*+•]|\d+\.)\s+", "", line)
         for sub in _split_cell_lines(body_raw):
             clean = _strip_md_inline(sub)
-            if not clean or _is_danbooru_tag_text(clean):
+            if not clean or _is_danbooru_tag_text(clean) or _SKIP_BRACKET_RE.match(clean):
                 continue
             m_beat = _BEAT_HEADER_RE.match(clean)
             if m_beat:
-                if not current_shot["beat_title"]:
-                    current_shot["beat_title"] = m_beat.group(1).strip()
+                inner = m_beat.group(1).strip()
+                if _is_caption_narration_bracket(sub, inner):
+                    current_shot["dialogue_lines"].append(f"__CAPTION__:{inner}")
+                elif not current_shot["beat_title"]:
+                    current_shot["beat_title"] = inner
                 continue
             m_sp = _SPEAKER_RE.match(clean)
             if m_sp:
                 label = m_sp.group(1).strip()
                 val = m_sp.group(3).strip()
+                if label in _NARRATION_SPEAKERS:
+                    if val and not _is_danbooru_tag_text(val):
+                        current_shot["dialogue_lines"].append(f"__CAPTION__:{_strip_outer_quotes(val)}")
+                    continue
                 if _DIALOGUE_FIELD_RE.match(label):
                     # 字段前缀如「台词：伊莉雅："..."」，剥离外层标签继续收
                     if val and not _is_danbooru_tag_text(val):
@@ -740,10 +806,12 @@ def parse_script_local(raw_text: str, default_font: str = "", default_size: int 
     speaker_counter: Counter[str] = Counter()
     for sh in shots:
         for dl in sh["dialogue_lines"]:
+            if dl.startswith("__CAPTION__:"):
+                continue
             m_sub = _SUBNUM_RE.match(dl)
             body = m_sub.group(2).strip() if m_sub else dl
             m_sp = _SPEAKER_RE.match(body)
-            if m_sp and _is_valid_speaker(m_sp.group(1)):
+            if m_sp and _is_valid_speaker(m_sp.group(1)) and m_sp.group(1).strip() not in _NARRATION_SPEAKERS:
                 speaker_counter[m_sp.group(1).strip()] += 1
 
     total_mentions = sum(speaker_counter.values())
@@ -796,11 +864,17 @@ def parse_script_local(raw_text: str, default_font: str = "", default_size: int 
         if sh["act"]:
             prev_act = sh["act"]
 
-        # 1. 自动建议「背景 / 时间」转场条
+        has_explicit_caption = any(
+            dl.startswith("__CAPTION__:")
+            or ((_SPEAKER_RE.match(dl) is not None) and _SPEAKER_RE.match(dl).group(1).strip() in _NARRATION_SPEAKERS)
+            for dl in sh["dialogue_lines"]
+        )
+
+        # 1. 自动建议「背景 / 时间」转场条（若本镜已有显式画面补充旁白则不重复插自动关键词）
         nar_text, nar_enabled, prev_scene_key, prev_clock_min = _suggest_narration(
             sh["scene"], sh.get("beat_title", ""), sh["act"], prev_scene_key, prev_clock_min, is_act_first
         )
-        if nar_text:
+        if nar_text and not has_explicit_caption:
             items.append({
                 "id": uuid.uuid4().hex[:10],
                 "shot_num": base_shot,
@@ -822,8 +896,28 @@ def parse_script_local(raw_text: str, default_font: str = "", default_size: int 
 
         for dl in sh["dialogue_lines"]:
             target_shot = base_shot
+            if dl.startswith("__CAPTION__:"):
+                cap_txt = dl[len("__CAPTION__:"):].strip()
+                if cap_txt:
+                    items.append({
+                        "id": uuid.uuid4().hex[:10],
+                        "shot_num": target_shot,
+                        "image_index": max(0, target_shot - 1),
+                        "role_id": NARRATION_ROLE_ID,
+                        "role_name": "背景 / 时间",
+                        "kind": "narration",
+                        "is_inner": False,
+                        "raw_text": cap_txt,
+                        "polished_text": "",
+                        "use_polished": False,
+                        "enabled": True,
+                        "scene_hint": sh["scene"][:80],
+                        "needs_check": False,
+                    })
+                continue
+
             body = _strip_md_inline(dl)
-            if not body or _is_danbooru_tag_text(body):
+            if not body or _is_danbooru_tag_text(body) or _SKIP_BRACKET_RE.match(body):
                 continue
 
             # 处理合并镜里的单镜编号，例如 "32：「……」"
@@ -836,6 +930,26 @@ def parse_script_local(raw_text: str, default_font: str = "", default_size: int 
 
             # 尝试匹配 "角色名（神态）：内容"
             m_sp = _SPEAKER_RE.match(body)
+            if m_sp and m_sp.group(1).strip() in _NARRATION_SPEAKERS:
+                cap_txt = _strip_outer_quotes(m_sp.group(3).strip())
+                if cap_txt:
+                    items.append({
+                        "id": uuid.uuid4().hex[:10],
+                        "shot_num": target_shot,
+                        "image_index": max(0, target_shot - 1),
+                        "role_id": NARRATION_ROLE_ID,
+                        "role_name": "背景 / 时间",
+                        "kind": "narration",
+                        "is_inner": False,
+                        "raw_text": cap_txt,
+                        "polished_text": "",
+                        "use_polished": False,
+                        "enabled": True,
+                        "scene_hint": sh["scene"][:80],
+                        "needs_check": False,
+                    })
+                continue
+
             if m_sp and _is_valid_speaker(m_sp.group(1)):
                 sp_name = m_sp.group(1).strip()
                 content = m_sp.group(3).strip()
@@ -952,10 +1066,51 @@ def parse_script_local(raw_text: str, default_font: str = "", default_size: int 
                 continue
             is_bullet = bool(re.match(r"^\s*(?:[-*+•]|\d+\.)\s+", raw_line))
             clean = _strip_md_inline(re.sub(r"^\s*(?:[-*+•]|\d+\.)\s+", "", line))
-            if not clean or _is_danbooru_tag_text(clean) or _BEAT_HEADER_RE.match(clean):
+            if not clean or _is_danbooru_tag_text(clean) or _SKIP_BRACKET_RE.match(clean):
+                continue
+            m_beat = _BEAT_HEADER_RE.match(clean)
+            if m_beat:
+                inner = m_beat.group(1).strip()
+                if _is_caption_narration_bracket(line, inner):
+                    items.append({
+                        "id": uuid.uuid4().hex[:10],
+                        "shot_num": shot_idx,
+                        "image_index": shot_idx - 1,
+                        "role_id": NARRATION_ROLE_ID,
+                        "role_name": "背景 / 时间",
+                        "kind": "narration",
+                        "is_inner": False,
+                        "raw_text": inner,
+                        "polished_text": "",
+                        "use_polished": False,
+                        "enabled": True,
+                        "scene_hint": "",
+                        "needs_check": False,
+                    })
+                    shot_idx += 1
                 continue
 
             m_sp = _SPEAKER_RE.match(clean)
+            if m_sp and m_sp.group(1).strip() in _NARRATION_SPEAKERS:
+                cap_txt = _strip_outer_quotes(m_sp.group(3).strip())
+                if cap_txt:
+                    items.append({
+                        "id": uuid.uuid4().hex[:10],
+                        "shot_num": shot_idx,
+                        "image_index": shot_idx - 1,
+                        "role_id": NARRATION_ROLE_ID,
+                        "role_name": "背景 / 时间",
+                        "kind": "narration",
+                        "is_inner": False,
+                        "raw_text": cap_txt,
+                        "polished_text": "",
+                        "use_polished": False,
+                        "enabled": True,
+                        "scene_hint": "",
+                        "needs_check": False,
+                    })
+                    shot_idx += 1
+                continue
             if m_sp and _is_valid_speaker(m_sp.group(1)):
                 sp_name = m_sp.group(1).strip()
                 content = m_sp.group(3).strip()
