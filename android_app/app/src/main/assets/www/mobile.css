@@ -1,3 +1,22 @@
+@font-face {
+  font-family: "CSMarkerGothic";
+  src: url("./fonts/LXGWMarkerGothic-Regular.ttf") format("truetype");
+  font-weight: 400 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "CSSweiToothpaste";
+  src: url("./fonts/SweiToothpasteCJKsc-Bold.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "CSSmileySans";
+  src: url("./fonts/SmileySans-Oblique.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
 :root {
   --bg: #111318;
   --panel: #181c24;

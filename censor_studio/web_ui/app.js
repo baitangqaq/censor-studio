@@ -18,6 +18,8 @@
 
     roles: [],
     fonts: [],
+    curatedFonts: [],
+    showAllFonts: false,
     loadedFontFamilies: new Map(), // fontPath -> cssFamily
     defaultFont: "",
     config: {},
@@ -105,8 +107,8 @@
   function apiPost(url, body = {}) {
     const payload = JSON.stringify({ ...body, epoch: body.epoch ?? app.epoch });
     if (!url.startsWith("/api/censor/") && !url.startsWith("/api/boxes/") &&
-        url !== "/api/config" && url !== "/api/dataset/config" && url !== "/api/roles" &&
-        url !== "/api/text/global_size") return postJson(url, payload);
+        !url.startsWith("/api/text/") &&
+        url !== "/api/config" && url !== "/api/dataset/config" && url !== "/api/roles") return postJson(url, payload);
     const job = editTail.then(() => postJson(url, payload));
     pendingEdits.add(job);
     const done = () => pendingEdits.delete(job);
@@ -245,17 +247,55 @@
     }
   }
 
+  function renderGlobalFontSelect() {
+    const sel = $("globalFontSelect");
+    if (!sel) return;
+    const curated = app.curatedFonts.length ? app.curatedFonts : app.fonts.filter((f) => f.curated);
+    const list = app.showAllFonts ? app.fonts : (curated.length ? curated : app.fonts);
+    const curVal = app.config.text_font || app.defaultFont || (list[0]?.path || "");
+
+    const bundled = list.filter((f) => f.group === "bundled");
+    const sysCur = list.filter((f) => f.group === "system");
+    const sysRest = list.filter((f) => f.group !== "bundled" && f.group !== "system");
+
+    let html = "";
+    const optHtml = (f) => `<option value="${escapeHtml(f.path)}">${escapeHtml(f.label || f.name)}</option>`;
+    if (bundled.length) {
+      html += `<optgroup label="⭐ 内置漫画嵌字精选（开源免费商用）">${bundled.map(optHtml).join("")}</optgroup>`;
+    }
+    if (sysCur.length) {
+      html += `<optgroup label="💻 本机中文精选">${sysCur.map(optHtml).join("")}</optgroup>`;
+    }
+    if (app.showAllFonts && sysRest.length) {
+      html += `<optgroup label="📂 全部系统字库（${sysRest.length} 个）">${sysRest.map(optHtml).join("")}</optgroup>`;
+    }
+    if (!html) {
+      html = `<option value="">默认中文字体</option>` + list.map(optHtml).join("");
+    }
+    // 若当前使用的字体不在精选清单中，临时补一项保证选中值不丢失
+    if (curVal && !list.some((f) => f.path === curVal)) {
+      const found = app.fonts.find((f) => f.path === curVal);
+      const lbl = found ? found.label : curVal.split(/[\\/]/).pop();
+      html = `<option value="${escapeHtml(curVal)}">当前：${escapeHtml(lbl)}</option>` + html;
+    }
+    sel.innerHTML = html;
+    if (curVal) sel.value = curVal;
+  }
+
   async function loadFontsList() {
     try {
       const res = await apiGet("/api/fonts");
       app.fonts = res.fonts || [];
+      app.curatedFonts = res.curated_fonts || app.fonts.filter((f) => f.curated);
       app.defaultFont = res.default_font || app.defaultFont;
+      renderGlobalFontSelect();
+      ensureWebFontLoaded(app.config.text_font || app.defaultFont);
+      app.roles.forEach((r) => ensureWebFontLoaded(r.font || app.defaultFont));
       if (!res.loaded) {
         setTimeout(loadFontsList, 1200);
         return;
       }
       renderRolesPanel();
-      app.roles.forEach((r) => ensureWebFontLoaded(r.font));
     } catch (_) {}
   }
 
@@ -369,8 +409,8 @@
     // 保存与水印
     $("outputDirInput").value = c.output_dir || "";
     $("formatSelect").value = c.format || "jpg";
-    $("qualitySlider").value = c.quality || 95;
-    $("qualityVal").textContent = c.quality || 95;
+    $("qualitySlider").value = c.quality || 98;
+    $("qualityVal").textContent = c.quality || 98;
     $("autoRenumberCheck").checked = c.auto_renumber !== false;
     $("nameTemplateInput").value = c.name_template || "{num:3}";
     $("nameCounterInput").value = c.name_counter ?? 1;
@@ -389,10 +429,15 @@
     $("apiModelInput").value = c.llm_model || "deepseek-chat";
     $("polishStrengthSelect").value = c.llm_polish_strength || "light";
 
-    // 全局统一字号
+    // 全局统一嵌字样式（字体 + 字号 + 清晰度风格 + 描边粗细）
     const gSize = Number(c.text_size || app.roles[0]?.size || 36);
     if ($("globalFontSizeSlider")) $("globalFontSizeSlider").value = Math.min(160, Math.max(14, gSize));
     if ($("globalFontSizeInput")) $("globalFontSizeInput").value = gSize;
+    if ($("globalTextStyleSelect")) $("globalTextStyleSelect").value = c.text_style_preset || "comic";
+    const sScale = Number(c.text_stroke_scale ?? 1.0);
+    if ($("globalStrokeScaleSlider")) $("globalStrokeScaleSlider").value = sScale;
+    if ($("globalStrokeScaleVal")) $("globalStrokeScaleVal").textContent = `${sScale.toFixed(1)}×`;
+    renderGlobalFontSelect();
 
     // 训练数据集手动留存控件
     syncDatasetControls();
@@ -1033,23 +1078,45 @@
     const dy1 = Math.max(minImgY, Math.min(Math.max(minImgY, maxImgY), cy - drawH * 0.5));
     const dx2 = dx1 + drawW;
 
-    // 可选半透明圆角底条（背景/时间）
-    if (st.bgEnabled && text) {
+    const preset = (app.config.text_style_preset || "comic").toLowerCase();
+    const strokeScale = Math.max(0.5, Math.min(2.0, Number(app.config.text_stroke_scale ?? 1.0)));
+    const presetMult = { comic: 1.0, bold: 1.38, card: 0.92, clean: 0.72 }[preset] || 1.0;
+    const effBgEnabled = Boolean(st.bgEnabled || preset === "card");
+    const effBgColor = (preset === "card" && !st.bgEnabled) ? "#0F172A" : st.bgColor;
+    const effBgOpacity = (preset === "card" && !st.bgEnabled) ? 0.62 : st.bgOpacity;
+
+    // 可选半透明圆角底条（背景/时间 或 柔雾底框保底档）
+    if (effBgEnabled && text) {
       const bgH = Math.min(drawH, totalH + padY * 2);
       const bgW = Math.min(drawW, widest + padX * 2);
       const by1 = dy1 + (drawH - bgH) / 2;
       let bx1 = dx1 + (drawW - bgW) / 2;
       if (st.align === "left") bx1 = dx1;
       else if (st.align === "right") bx1 = dx2 - bgW;
-      drawRoundedRect(bx1, by1, bgW, bgH, Math.max(4, Math.min(14, bgH / 4)));
-      ctx.fillStyle = hexToRgbaStr(st.bgColor, st.bgOpacity);
+      drawRoundedRect(bx1, by1, bgW, bgH, Math.max(6, Math.min(18, bgH / 4)));
+      ctx.fillStyle = hexToRgbaStr(effBgColor, effBgOpacity);
       ctx.fill();
+      if (preset === "card") {
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
+        ctx.stroke();
+      }
     }
 
-    // 绘制文字
+    // 绘制专业漫画级文字（饱满圆润描边 + 自适应柔和外投影，复杂底图也一眼看清）
     ctx.textBaseline = "top";
     ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.miterLimit = 2;
     const startY = dy1 + (drawH - totalH) / 2 + (lineH - fontSizePx) * 0.25;
+    const useHalo = Boolean(st.stroke) && (preset === "comic" || preset === "bold") && !effBgEnabled;
+    const strokeLineW = Math.max(2, fontSizePx * 0.28 * strokeScale * presetMult);
+    const hexS = (st.strokeColor || "#FFFFFF").replace("#", "");
+    const sr = parseInt(hexS.slice(0, 2) || "ff", 16);
+    const sg = parseInt(hexS.slice(2, 4) || "ff", 16);
+    const sb = parseInt(hexS.slice(4, 6) || "ff", 16);
+    const isLightStroke = (0.299 * sr + 0.587 * sg + 0.114 * sb) >= 150;
+
     lines.forEach((ln, idx) => {
       const lw = ctx.measureText(ln).width;
       let tx = dx1 + (drawW - lw) / 2;
@@ -1057,9 +1124,19 @@
       else if (st.align === "right") tx = dx2 - padX - lw;
       const ty = startY + idx * lineH;
       if (st.stroke) {
-        ctx.lineWidth = Math.max(1.5, fontSizePx / 6);
+        ctx.save();
+        if (useHalo) {
+          ctx.shadowColor = isLightStroke
+            ? (preset === "bold" ? "rgba(15, 23, 42, 0.72)" : "rgba(15, 23, 42, 0.56)")
+            : (preset === "bold" ? "rgba(0, 0, 0, 0.58)" : "rgba(0, 0, 0, 0.42)");
+          ctx.shadowBlur = Math.max(2, fontSizePx * (preset === "bold" ? 0.19 : 0.14));
+          ctx.shadowOffsetX = 0;
+          ctx.shadowOffsetY = Math.max(1, fontSizePx * 0.04);
+        }
+        ctx.lineWidth = strokeLineW;
         ctx.strokeStyle = st.strokeColor;
         ctx.strokeText(ln, tx, ty);
+        ctx.restore();
       }
       ctx.fillStyle = st.color;
       ctx.fillText(ln, tx, ty);
@@ -1617,10 +1694,6 @@
   function renderRolesPanel() {
     const wrap = $("rolesPanelList");
     wrap.innerHTML = "";
-    const fontOpts = `<option value="">默认中文字体</option>` + app.fonts.map((f) =>
-      `<option value="${f.path.replace(/"/g, "&quot;")}">${f.label}</option>`
-    ).join("");
-
     app.roles.forEach((role, rIdx) => {
       const card = document.createElement("div");
       card.className = "role-card" + (role.is_narration ? " narration" : "");
@@ -1635,13 +1708,7 @@
           <label class="role-ctrl-item">描边 <input type="checkbox" class="rc-stroke" ${role.stroke !== false ? "checked" : ""} /> <input type="color" class="rc-scolor" value="${role.stroke_color || "#FFFFFF"}" /></label>
           <label class="role-ctrl-item"><input type="checkbox" class="rc-bg" ${role.bg_enabled ? "checked" : ""} /> 背景底条</label>
         </div>
-        <div class="role-font-row">
-          <select class="rc-font">${fontOpts}</select>
-        </div>
       `;
-
-      const fontSel = card.querySelector(".rc-font");
-      fontSel.value = role.font || "";
 
       const syncRoles = () => {
         apiPost("/api/roles", { roles: app.roles }).catch(() => {});
@@ -1669,11 +1736,6 @@
       });
       card.querySelector(".rc-bg").addEventListener("change", (e) => {
         role.bg_enabled = e.target.checked;
-        syncRoles();
-      });
-      fontSel.addEventListener("change", (e) => {
-        role.font = e.target.value;
-        ensureWebFontLoaded(role.font);
         syncRoles();
       });
       card.querySelector(".btn-insert-role").addEventListener("click", () => insertQuickBoxForRole(role.id));
@@ -3064,6 +3126,49 @@
       if (v >= 12 && v <= 200) applyGlobalFontSize(v, false);
     });
     $("globalFontSizeInput")?.addEventListener("change", (e) => applyGlobalFontSize(e.target.value, true));
+
+    // 全局统一字体（默认精选漫画字库，按需可展开全部系统字库）
+    $("chkShowAllFonts")?.addEventListener("change", (e) => {
+      app.showAllFonts = Boolean(e.target.checked);
+      renderGlobalFontSelect();
+    });
+    $("globalFontSelect")?.addEventListener("change", async (e) => {
+      const fpath = e.target.value || "";
+      if (!fpath) return;
+      app.config.text_font = fpath;
+      app.defaultFont = fpath;
+      app.roles.forEach((r) => { r.font = fpath; });
+      app.boxes.forEach((b) => { b.font = ""; });
+      ensureWebFontLoaded(fpath);
+      renderCanvas();
+      try {
+        const res = await apiPost("/api/text/global_font", { font: fpath, cur_idx: app.curIdx });
+        if (res && Array.isArray(res.roles)) app.roles = res.roles;
+        if (res && Array.isArray(res.boxes) && app.curIdx >= 0) app.boxes = res.boxes;
+        renderCanvas();
+        toast("已全套切换统一字体", "success", 1800);
+      } catch (err) {
+        toast(`全局字体同步失败: ${err.message}`, "error");
+      }
+    });
+
+    // 全局嵌字清晰度风格 + 描边粗细
+    let globalStyleTimer = null;
+    const applyGlobalTextStyle = (immediate = false) => {
+      const preset = $("globalTextStyleSelect")?.value || "comic";
+      const scale = Number($("globalStrokeScaleSlider")?.value || 1.0);
+      app.config.text_style_preset = preset;
+      app.config.text_stroke_scale = scale;
+      if ($("globalStrokeScaleVal")) $("globalStrokeScaleVal").textContent = `${scale.toFixed(1)}×`;
+      renderCanvas();
+      clearTimeout(globalStyleTimer);
+      const commit = () => apiPost("/api/text/global_style", { style_preset: preset, stroke_scale: scale }).catch(() => {});
+      if (immediate) commit();
+      else globalStyleTimer = setTimeout(commit, 150);
+    };
+    $("globalTextStyleSelect")?.addEventListener("change", () => applyGlobalTextStyle(true));
+    $("globalStrokeScaleSlider")?.addEventListener("input", () => applyGlobalTextStyle(false));
+    $("globalStrokeScaleSlider")?.addEventListener("change", () => applyGlobalTextStyle(true));
 
     // 嵌字与角色面板控件
     $("btnAddRole").addEventListener("click", addNewRole);

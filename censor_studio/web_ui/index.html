@@ -244,7 +244,20 @@
       <div class="rtab-body" id="rtabText">
         <div class="card">
           <div class="card-title-row">
-            <span class="card-title">🔤 全局统一字号（全角色 · 全套联动）</span>
+            <span class="card-title">✒️ 全局统一嵌字样式（全角色 · 全套联动）</span>
+          </div>
+          <div class="form-col" style="margin-top:6px;">
+            <div class="card-title-row" style="margin-bottom:4px;">
+              <label style="margin:0;">统一字体（默认精选漫画字库）</label>
+              <label class="check-inline" style="font-size:11px;color:#94a3b8;gap:4px;">
+                <input type="checkbox" id="chkShowAllFonts" />
+                <span>展开全部系统字库</span>
+              </label>
+            </div>
+            <select id="globalFontSelect" class="select-full"></select>
+          </div>
+          <div class="card-title-row" style="margin-top:8px;">
+            <label style="margin:0;">统一字号</label>
             <div class="inline-flex">
               <input type="number" id="globalFontSizeInput" min="12" max="200" step="2" value="36" style="width:64px;padding:3px 6px;" />
               <span class="muted">px</span>
@@ -253,8 +266,21 @@
           <div class="slider-row">
             <input type="range" id="globalFontSizeSlider" min="14" max="160" step="2" value="36" />
           </div>
+          <div class="form-row" style="margin-top:6px;">
+            <label>清晰度风格</label>
+            <select id="globalTextStyleSelect" class="select-full">
+              <option value="comic">✨ 漫画双层清透（描边+柔暗外影 · 推荐）</option>
+              <option value="bold">🔥 超粗醒目描边（强对比复杂画面）</option>
+              <option value="card">🛡️ 柔雾底框保底（极乱背景一秒看清）</option>
+              <option value="clean">🪶 极简细描边（清爽无投影）</option>
+            </select>
+          </div>
+          <div class="slider-row" style="margin-top:4px;">
+            <label>描边粗细 <b id="globalStrokeScaleVal">1.0×</b></label>
+            <input type="range" id="globalStrokeScaleSlider" min="0.6" max="1.8" step="0.1" value="1.0" />
+          </div>
           <div class="muted" style="font-size:11.5px;line-height:1.45;">
-            拖动或输入即可一次性统一调整所有角色与整套图包的字号，字框会自动随字号缩放不压字。
+            字体、字号与描边外影全部一键统一调整并实时同步整套图包；每个角色只需配不同字色即可。
           </div>
         </div>
 
@@ -355,13 +381,14 @@
           <div class="form-row">
             <label>导出格式</label>
             <select id="formatSelect" class="select-full">
-              <option value="jpg">JPG（体积小）</option>
-              <option value="png">PNG（无损）</option>
+              <option value="jpg">JPG（4:4:4 高保真不发灰 · 推荐）</option>
+              <option value="png">PNG（100% 原色无损）</option>
+              <option value="webp">WebP（高效高清 · 100%=无损）</option>
             </select>
           </div>
           <div class="slider-row">
-            <label>JPG 质量 <b id="qualityVal">95</b></label>
-            <input type="range" id="qualitySlider" min="60" max="100" value="95" />
+            <label>导出质量 <b id="qualityVal">98</b> <small class="muted">(JPG 已启 4:4:4 零色度压缩)</small></label>
+            <input type="range" id="qualitySlider" min="60" max="100" value="98" />
           </div>
           <div class="form-col">
             <label class="check-inline" style="color:#93c5fd;font-weight:600;">

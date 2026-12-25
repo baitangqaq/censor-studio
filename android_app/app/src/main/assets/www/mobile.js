@@ -30,13 +30,16 @@
       brushRadius: 34,
       strength: 5,
       solidColor: "#000000",
+      globalFont: "marker",
       globalFontSize: 36,
+      textStylePreset: "comic",
+      textStrokeScale: 1.0,
       wmEnabled: false,
       wmPos: "bottom-right",
       wmOpacity: 60,
       wmScale: 15,
-      expFormat: "image/jpeg",
-      expQuality: 94,
+      expFormat: "image/png",
+      expQuality: 98,
     },
     wmImg: null,
 
@@ -92,6 +95,29 @@
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state.cfg));
     } catch (_) {}
+  }
+
+  function getTextRenderOpts() {
+    return {
+      fontKey: state.cfg.globalFont || "marker",
+      stylePreset: state.cfg.textStylePreset || "comic",
+      strokeScale: Number(state.cfg.textStrokeScale ?? 1.0),
+    };
+  }
+
+  function preloadMobileFont(fontKey) {
+    try {
+      const info = E.resolveMobileFont(fontKey || state.cfg.globalFont || "marker");
+      if (document.fonts && document.fonts.load) {
+        document.fonts.load(`${info.weight || 400} 32px ${info.family}`).then(() => renderCanvas()).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  function mimeToExt(mime) {
+    if (mime === "image/png") return "png";
+    if (mime === "image/webp") return "webp";
+    return "jpg";
   }
 
   function rolesMap() {
@@ -458,7 +484,7 @@
       const showOutline = state.tool === "select";
       boxes.forEach((b, i) => {
         if (b.enabled === false) return;
-        E.drawTextBoxOnCtx(ctx, b, rmap, state.zoom, state.panX, state.panY, i === state.selectedBoxIdx, showOutline, state.imgW, state.imgH);
+        E.drawTextBoxOnCtx(ctx, b, rmap, state.zoom, state.panX, state.panY, i === state.selectedBoxIdx, showOutline, state.imgW, state.imgH, getTextRenderOpts());
       });
     }
   }
@@ -1129,7 +1155,7 @@
       position: state.cfg.wmPos,
       opacity: state.cfg.wmOpacity,
       scale: state.cfg.wmScale,
-    });
+    }, getTextRenderOpts());
   }
 
   function triggerDownload(blob, filename) {
@@ -1149,10 +1175,10 @@
       return;
     }
     const im = state.images[state.curIdx];
-    const mime = state.cfg.expFormat || "image/jpeg";
-    const ext = mime === "image/png" ? "png" : "jpg";
+    const mime = state.cfg.expFormat || "image/png";
+    const ext = mimeToExt(mime);
     const outC = await buildFinalCanvasForIndex(state.curIdx);
-    const blob = await canvasToBlob(outC, mime, Number(state.cfg.expQuality || 94) / 100);
+    const blob = await canvasToBlob(outC, mime, Number(state.cfg.expQuality || 98) / 100);
     const fname = `${im.name.replace(/\.[^.]+$/, "")}_cs.${ext}`;
 
     if (Bridge) {
@@ -1208,9 +1234,9 @@
     }
 
     closeSheet("sheetExport");
-    const mime = state.cfg.expFormat || "image/jpeg";
-    const ext = mime === "image/png" ? "png" : "jpg";
-    const q = Number(state.cfg.expQuality || 94) / 100;
+    const mime = state.cfg.expFormat || "image/png";
+    const ext = mimeToExt(mime);
+    const q = Number(state.cfg.expQuality || 98) / 100;
     const padW = Math.max(3, String(indices.length).length);
     const albumSubdir = `Set_${formatStamp()}`;
 
@@ -1251,9 +1277,9 @@
     }
 
     closeSheet("sheetExport");
-    const mime = state.cfg.expFormat || "image/jpeg";
-    const ext = mime === "image/png" ? "png" : "jpg";
-    const q = Number(state.cfg.expQuality || 94) / 100;
+    const mime = state.cfg.expFormat || "image/png";
+    const ext = mimeToExt(mime);
+    const q = Number(state.cfg.expQuality || 98) / 100;
     const padW = Math.max(3, String(indices.length).length);
     const entries = [];
 
@@ -1553,6 +1579,25 @@
     });
     $("mGlobalSizeInput")?.addEventListener("change", (e) => applyMobileGlobalFontSize(e.target.value));
 
+    $("mGlobalFontSelect")?.addEventListener("change", (e) => {
+      state.cfg.globalFont = e.target.value || "marker";
+      saveCfg();
+      preloadMobileFont(state.cfg.globalFont);
+      renderCanvas();
+    });
+    $("mGlobalStyleSelect")?.addEventListener("change", (e) => {
+      state.cfg.textStylePreset = e.target.value || "comic";
+      saveCfg();
+      renderCanvas();
+    });
+    $("mGlobalStrokeSlider")?.addEventListener("input", (e) => {
+      const v = Number(e.target.value || 1.0);
+      state.cfg.textStrokeScale = v;
+      if ($("mGlobalStrokeVal")) $("mGlobalStrokeVal").textContent = `${v.toFixed(1)}×`;
+      saveCfg();
+      renderCanvas();
+    });
+
     $("mBtnAddRole").addEventListener("click", () => {
       const idx = state.roles.filter((r) => !r.is_narration).length + 1;
       const cols = ["#FF3B7F", "#2563EB", "#EA580C", "#059669", "#7C3AED"];
@@ -1618,6 +1663,17 @@
   }
 
   function syncSettingsUI() {
+    const fontSel = $("mGlobalFontSelect");
+    if (fontSel && E.MOBILE_FONT_PRESETS) {
+      fontSel.innerHTML = E.MOBILE_FONT_PRESETS.map((f) => `<option value="${escapeHtml(f.key)}">${escapeHtml(f.label)}</option>`).join("");
+      fontSel.value = state.cfg.globalFont || "marker";
+      preloadMobileFont(fontSel.value);
+    }
+    if ($("mGlobalStyleSelect")) $("mGlobalStyleSelect").value = state.cfg.textStylePreset || "comic";
+    const sSc = Number(state.cfg.textStrokeScale ?? 1.0);
+    if ($("mGlobalStrokeSlider")) $("mGlobalStrokeSlider").value = sSc;
+    if ($("mGlobalStrokeVal")) $("mGlobalStrokeVal").textContent = `${sSc.toFixed(1)}×`;
+
     const gSz = Number(state.cfg.globalFontSize || 36);
     if ($("mGlobalSizeSlider")) $("mGlobalSizeSlider").value = Math.min(160, Math.max(14, gSz));
     if ($("mGlobalSizeInput")) $("mGlobalSizeInput").value = gSz;

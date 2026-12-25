@@ -83,7 +83,7 @@ def _get_lan_ip() -> str:
 DEFAULT_WEB_CONFIG: dict[str, Any] = {
     "output_dir": "",
     "format": "jpg",
-    "quality": 95,
+    "quality": 98,
     "effect": "mosaic",
     "strength": 5,
     "conf": 0.55,
@@ -103,6 +103,8 @@ DEFAULT_WEB_CONFIG: dict[str, Any] = {
     "text_color": "#FF3B7F",
     "text_stroke": True,
     "text_align": "center",
+    "text_style_preset": "comic",   # comic | bold | card | clean
+    "text_stroke_scale": 1.0,
     # Web 工作台扩展项
     "undo_budget_mb": 0,  # 0 表示不限，正数只控制内存驻留量
     "brush_radius": 32,
@@ -181,6 +183,7 @@ def _format_output_filename(template: str, orig_path: Path, counter: int, ext: s
 RENDER_KEYS = {
     "format", "quality", "upscale_enabled", "upscale_model",
     "text_font", "text_size", "text_color", "text_stroke", "text_align",
+    "text_style_preset", "text_stroke_scale",
     "wm_enabled", "wm_path", "wm_position", "wm_opacity", "wm_scale",
 }
 
@@ -253,9 +256,15 @@ class StudioState:
         self._thumb_cache: OrderedDict[int, bytes] = OrderedDict()
         self._exported_indices: set[int] = set()
 
-        # 独立嵌字图层与角色样式
-        self.default_font = self.config.get("text_font") or core.default_font_path()
-        self.fonts: list[dict[str, Any]] = []
+        # 独立嵌字图层与角色样式（立即可用精选漫画字库，后台再补扫全系统字库）
+        cfg_font = str(self.config.get("text_font") or "").strip()
+        if cfg_font and not Path(cfg_font).exists():
+            cfg_font = ""
+        self.default_font = cfg_font or core.default_font_path()
+        self.curated_fonts: list[dict[str, Any]] = [
+            {**item, "idx": i} for i, item in enumerate(core.list_curated_fonts())
+        ]
+        self.fonts: list[dict[str, Any]] = list(self.curated_fonts)
         self._fonts_loaded = False
         self.roles: list[dict[str, Any]] = script_parser.build_default_roles(
             ["角色A", "角色B"],
@@ -304,19 +313,37 @@ class StudioState:
 
     def _scan_fonts_bg(self) -> None:
         try:
+            curated = core.list_curated_fonts()
             raw_fonts = core.list_system_fonts()
-            result = []
-            for idx, (label, path) in enumerate(raw_fonts):
+            result: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for item in curated:
+                key = str(Path(item["path"]).resolve()).lower()
+                seen.add(key)
+                result.append({**item, "idx": len(result)})
+            curated_list = list(result)
+            for label, path in raw_fonts:
                 p = Path(path)
+                try:
+                    key = str(p.resolve()).lower()
+                except Exception:
+                    key = str(p).lower()
+                if key in seen:
+                    continue
+                seen.add(key)
                 result.append({
-                    "idx": idx,
+                    "idx": len(result),
                     "label": label,
                     "name": label.split("  (")[0],
+                    "desc": "",
                     "path": path,
                     "ext": p.suffix.lower(),
+                    "group": "system_all",
+                    "curated": False,
                     "web_playable": p.suffix.lower() in {".ttf", ".otf"},
                 })
             with self.lock:
+                self.curated_fonts = curated_list
                 self.fonts = result
                 self._fonts_loaded = True
                 if not self.default_font and result:
@@ -866,8 +893,8 @@ class StudioState:
         do_up = bool(snap.config.get("upscale_enabled", False)) if upscale is None else bool(upscale)
         composed = self.compose_for_output(snap, upscale=do_up, upscale_model=upscale_model)
         fmt = str(snap.config.get("format", "jpg")).lower()
-        ext = "png" if fmt == "png" else "jpg"
-        quality = int(snap.config.get("quality", 95))
+        ext = "png" if fmt == "png" else ("webp" if fmt == "webp" else "jpg")
+        quality = int(snap.config.get("quality", 98))
         tpl = template_override if template_override is not None else snap.config.get("name_template", "{num:3}")
         fname = _format_output_filename(tpl, snap.source, counter, ext)
         target = core.unique_path(out_dir / fname)
@@ -996,6 +1023,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     self._send_json({
                         "loaded": STATE._fonts_loaded,
                         "default_font": STATE.default_font,
+                        "curated_fonts": STATE.curated_fonts,
                         "fonts": STATE.fonts,
                     })
                 return
@@ -1248,6 +1276,55 @@ class StudioHandler(BaseHTTPRequestHandler):
                     "size": size,
                     "roles": updated_roles,
                     "boxes": cur_boxes,
+                    "render_version": version,
+                })
+                return
+
+            if path == "/api/text/global_font":
+                font_path = str(body.get("font") or "").strip() or core.default_font_path()
+                cur_idx = body.get("cur_idx")
+                if not Path(font_path).exists():
+                    raise ValueError(f"字体文件不存在: {font_path}")
+                with STATE.lock:
+                    STATE._check_epoch(body.get("epoch"))
+                    STATE.config["text_font"] = font_path
+                    STATE.default_font = font_path
+                    STATE.save_config()
+                    updated_roles = copy.deepcopy(STATE.roles)
+                    for r in updated_roles:
+                        r["font"] = font_path
+                    STATE.roles = updated_roles
+                    for blist in STATE.text_boxes.values():
+                        for b in blist:
+                            b["font"] = ""
+                    STATE.invalidate_render()
+                    version = STATE.render_version
+                    cur_boxes = copy.deepcopy(STATE.text_boxes.get(int(cur_idx), [])) if cur_idx is not None and int(cur_idx) >= 0 else None
+                self._send_json({
+                    "ok": True,
+                    "font": font_path,
+                    "roles": updated_roles,
+                    "boxes": cur_boxes,
+                    "render_version": version,
+                })
+                return
+
+            if path == "/api/text/global_style":
+                preset = str(body.get("style_preset") or STATE.config.get("text_style_preset") or "comic").strip().lower()
+                if preset not in {"comic", "bold", "card", "clean"}:
+                    preset = "comic"
+                stroke_scale = max(0.5, min(2.0, float(body.get("stroke_scale", STATE.config.get("text_stroke_scale", 1.0)))))
+                with STATE.lock:
+                    STATE._check_epoch(body.get("epoch"))
+                    STATE.config["text_style_preset"] = preset
+                    STATE.config["text_stroke_scale"] = round(stroke_scale, 2)
+                    STATE.save_config()
+                    STATE.invalidate_render()
+                    version = STATE.render_version
+                self._send_json({
+                    "ok": True,
+                    "style_preset": preset,
+                    "stroke_scale": round(stroke_scale, 2),
                     "render_version": version,
                 })
                 return

@@ -194,12 +194,32 @@
       <div class="m-sheet-body m-scroll-pad">
         <div class="m-card">
           <div class="m-card-head">
-            <span>🔤 全局统一字号（全角色 · 全套联动）</span>
+            <span>✒️ 全局统一嵌字样式（全角色 · 全套联动）</span>
+          </div>
+          <div class="m-field">
+            <label>统一字体（内置精选漫画字库）</label>
+            <select id="mGlobalFontSelect"></select>
+          </div>
+          <div class="m-card-head" style="margin-top:6px;">
+            <span>统一字号</span>
             <b id="mGlobalSizeVal">36 px</b>
           </div>
           <div class="m-slider-inline">
             <input type="range" id="mGlobalSizeSlider" min="14" max="160" step="2" value="36" />
             <input type="number" id="mGlobalSizeInput" min="12" max="200" step="2" value="36" style="width:68px;padding:4px 6px;" />
+          </div>
+          <div class="m-field" style="margin-top:6px;">
+            <label>清晰度风格</label>
+            <select id="mGlobalStyleSelect">
+              <option value="comic">✨ 漫画双层清透（描边+柔暗外影 · 推荐）</option>
+              <option value="bold">🔥 超粗醒目描边（复杂画面）</option>
+              <option value="card">🛡️ 柔雾底框保底（极乱背景）</option>
+              <option value="clean">🪶 极简细描边</option>
+            </select>
+          </div>
+          <div class="m-slider-inline">
+            <span>描边粗细 <b id="mGlobalStrokeVal">1.0×</b></span>
+            <input type="range" id="mGlobalStrokeSlider" min="0.6" max="1.8" step="0.1" value="1.0" />
           </div>
         </div>
 
@@ -304,13 +324,14 @@
         <div class="m-field">
           <label>导出格式</label>
           <select id="mExpFormat">
-            <option value="image/jpeg">JPG（推荐，体积小）</option>
-            <option value="image/png">PNG（无损）</option>
+            <option value="image/png">PNG（100% 原色无损 · 色彩最佳）</option>
+            <option value="image/webp">WebP（高保真色彩 · 体积小）</option>
+            <option value="image/jpeg">JPG（通用兼容 · 建议 98%）</option>
           </select>
         </div>
         <div class="m-slider-inline">
-          <span>JPG 质量 <b id="mExpQualVal">94</b>%</span>
-          <input type="range" id="mExpQual" min="65" max="100" value="94" />
+          <span>导出质量 <b id="mExpQualVal">98</b>%</span>
+          <input type="range" id="mExpQual" min="65" max="100" value="98" />
         </div>
         <button class="m-btn m-btn-primary m-btn-lg" id="mBtnExpSingle">📥 保存当前张（支持直接存相册/分享）</button>
         <div class="m-muted" style="line-height:1.5;">

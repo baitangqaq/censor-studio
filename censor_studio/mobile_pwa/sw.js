@@ -1,4 +1,4 @@
-const CACHE_NAME = "censor-studio-pwa-v2";
+const CACHE_NAME = "censor-studio-pwa-v3";
 const ASSETS = [
   "./",
   "./index.html",
@@ -7,7 +7,10 @@ const ASSETS = [
   "./mobile.js",
   "./manifest.json",
   "./icon-192.png",
-  "./icon-512.png"
+  "./icon-512.png",
+  "./fonts/LXGWMarkerGothic-Regular.ttf",
+  "./fonts/SweiToothpasteCJKsc-Bold.woff2",
+  "./fonts/SmileySans-Oblique.woff2"
 ];
 
 self.addEventListener("install", (event) => {

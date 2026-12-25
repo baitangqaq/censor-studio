@@ -1511,7 +1511,29 @@ window.CSEngine = (() => {
     };
   }
 
-  function drawTextBoxOnCtx(ctx, b, rolesMap, scale = 1, ox = 0, oy = 0, drawSelection = false, showOutline = false, imgW = 0, imgH = 0) {
+  const MOBILE_FONT_PRESETS = [
+    { key: "marker", label: "⭐ 霞鹜漫黑 — 日漫马克笔（推荐主力）", family: '"CSMarkerGothic", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif', weight: "400" },
+    { key: "toothpaste", label: "⭐ 狮尾牙膏圆体 Bold — 萌系少女漫", family: '"CSSweiToothpaste", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif', weight: "700" },
+    { key: "smiley", label: "⭐ 得意黑 — 微斜冲击/情绪/拟声词", family: '"CSSmileySans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif', weight: "400" },
+    { key: "sys-sans", label: "💻 系统清脆黑体", family: '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif', weight: "700" },
+    { key: "sys-serif", label: "💻 系统日系明朝 / 宋体", family: '"Noto Serif CJK SC", "Songti SC", "SimSun", serif', weight: "700" },
+  ];
+
+  function resolveMobileFont(fontKey) {
+    const found = MOBILE_FONT_PRESETS.find((f) => f.key === fontKey);
+    return found || MOBILE_FONT_PRESETS[0];
+  }
+
+  function isLightHex(hex) {
+    const s = String(hex || "#FFFFFF").replace("#", "").trim();
+    const full = s.length === 3 ? s.split("").map((c) => c + c).join("") : s;
+    const r = parseInt(full.slice(0, 2) || "ff", 16);
+    const g = parseInt(full.slice(2, 4) || "ff", 16);
+    const b = parseInt(full.slice(4, 6) || "ff", 16);
+    return (0.299 * r + 0.587 * g + 0.114 * b) >= 150;
+  }
+
+  function drawTextBoxOnCtx(ctx, b, rolesMap, scale = 1, ox = 0, oy = 0, drawSelection = false, showOutline = false, imgW = 0, imgH = 0, renderOpts = null) {
     const [x1, y1, x2, y2] = b.box;
     const sx1 = x1 * scale + ox;
     const sy1 = y1 * scale + oy;
@@ -1523,7 +1545,16 @@ window.CSEngine = (() => {
 
     const st = resolveBoxStyle(b, rolesMap);
     const text = String(b.text || "").trim();
-    const fontFamily = `"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif`;
+    const opts = renderOpts || {};
+    const fontInfo = resolveMobileFont(opts.fontKey || "marker");
+    const fontFamily = fontInfo.family;
+    const fontWeight = fontInfo.weight || "700";
+    const preset = String(opts.stylePreset || "comic").toLowerCase();
+    const strokeScale = Math.max(0.5, Math.min(2.0, Number(opts.strokeScale ?? 1.0)));
+    const presetMult = { comic: 1.0, bold: 1.38, card: 0.92, clean: 0.72 }[preset] || 1.0;
+    const effBgEnabled = Boolean(st.bgEnabled || preset === "card");
+    const effBgColor = (preset === "card" && !st.bgEnabled) ? "#0F172A" : st.bgColor;
+    const effBgOpacity = (preset === "card" && !st.bgEnabled) ? 0.62 : st.bgOpacity;
 
     ctx.save();
     const refImgW = imgW > 0 ? imgW * scale : Math.max(bw * 2.5, (ctx.canvas?.width || 800));
@@ -1536,9 +1567,9 @@ window.CSEngine = (() => {
     let padX = 4, padY = 4, lines = [""], lineH = fontSize * 1.24, totalH = lineH, widest = 0;
 
     while (true) {
-      ctx.font = `700 ${fontSize}px ${fontFamily}`;
-      padX = st.bgEnabled ? Math.max(5, fontSize / 3) : Math.max(3, fontSize / 6);
-      padY = st.bgEnabled ? Math.max(4, fontSize / 4) : Math.max(2, fontSize / 6);
+      ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+      padX = effBgEnabled ? Math.max(6, fontSize / 3) : Math.max(4, fontSize / 5);
+      padY = effBgEnabled ? Math.max(5, fontSize / 4) : Math.max(3, fontSize / 5);
       const effBw = Math.min(maxCanvasW, Math.max(bw, fontSize * 4.5 + padX * 2));
       const availW = Math.max(10, effBw - padX * 2);
       lines = wrapLines(ctx, text, availW);
@@ -1561,21 +1592,32 @@ window.CSEngine = (() => {
     const dy1 = Math.max(minY, Math.min(Math.max(minY, maxY), cy - drawH * 0.5));
     const dx2 = dx1 + drawW;
 
-    if (st.bgEnabled && text) {
+    if (effBgEnabled && text) {
       const bgH = Math.min(drawH, totalH + padY * 2);
       const bgW = Math.min(drawW, widest + padX * 2);
       const by1 = dy1 + (drawH - bgH) / 2;
       let bx1 = dx1 + (drawW - bgW) / 2;
       if (st.align === "left") bx1 = dx1;
       else if (st.align === "right") bx1 = dx2 - bgW;
-      drawRoundedRect(ctx, bx1, by1, bgW, bgH, Math.max(4, Math.min(16, bgH / 4)));
-      ctx.fillStyle = hexToRgba(st.bgColor, st.bgOpacity);
+      drawRoundedRect(ctx, bx1, by1, bgW, bgH, Math.max(6, Math.min(18, bgH / 4)));
+      ctx.fillStyle = hexToRgba(effBgColor, effBgOpacity);
       ctx.fill();
+      if (preset === "card") {
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
+        ctx.stroke();
+      }
     }
 
     ctx.textBaseline = "top";
     ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.miterLimit = 2;
     const startY = dy1 + (drawH - totalH) / 2 + (lineH - fontSize) * 0.22;
+    const useHalo = Boolean(st.stroke) && (preset === "comic" || preset === "bold") && !effBgEnabled;
+    const strokeLineW = Math.max(2, fontSize * 0.28 * strokeScale * presetMult);
+    const lightStroke = isLightHex(st.strokeColor);
+
     lines.forEach((ln, idx) => {
       const lw = ctx.measureText(ln).width;
       let tx = dx1 + (drawW - lw) / 2;
@@ -1583,9 +1625,19 @@ window.CSEngine = (() => {
       else if (st.align === "right") tx = dx2 - padX - lw;
       const ty = startY + idx * lineH;
       if (st.stroke) {
-        ctx.lineWidth = Math.max(1.8, fontSize / 5.5);
+        ctx.save();
+        if (useHalo) {
+          ctx.shadowColor = lightStroke
+            ? (preset === "bold" ? "rgba(15, 23, 42, 0.72)" : "rgba(15, 23, 42, 0.56)")
+            : (preset === "bold" ? "rgba(0, 0, 0, 0.58)" : "rgba(0, 0, 0, 0.42)");
+          ctx.shadowBlur = Math.max(2, fontSize * (preset === "bold" ? 0.19 : 0.14));
+          ctx.shadowOffsetX = 0;
+          ctx.shadowOffsetY = Math.max(1, fontSize * 0.04);
+        }
+        ctx.lineWidth = strokeLineW;
         ctx.strokeStyle = st.strokeColor;
         ctx.strokeText(ln, tx, ty);
+        ctx.restore();
       }
       ctx.fillStyle = st.color;
       ctx.fillText(ln, tx, ty);
@@ -1626,7 +1678,7 @@ window.CSEngine = (() => {
     ctx.restore();
   }
 
-  function compositeFullCanvas(workCanvas, boxes, rolesMap, wmImg, wmCfg) {
+  function compositeFullCanvas(workCanvas, boxes, rolesMap, wmImg, wmCfg, renderOpts = null) {
     const out = document.createElement("canvas");
     out.width = workCanvas.width;
     out.height = workCanvas.height;
@@ -1634,7 +1686,7 @@ window.CSEngine = (() => {
     octx.drawImage(workCanvas, 0, 0);
     for (const b of boxes || []) {
       if (b.enabled === false || !String(b.text || "").trim()) continue;
-      drawTextBoxOnCtx(octx, b, rolesMap, 1, 0, 0, false, false, out.width, out.height);
+      drawTextBoxOnCtx(octx, b, rolesMap, 1, 0, 0, false, false, out.width, out.height, renderOpts);
     }
     if (wmImg && wmCfg && wmCfg.enabled) {
       const targetW = Math.max(16, Math.round(out.width * (Number(wmCfg.scale || 15) / 100)));
@@ -1740,6 +1792,8 @@ window.CSEngine = (() => {
 
   return {
     NARRATION_ROLE_ID,
+    MOBILE_FONT_PRESETS,
+    resolveMobileFont,
     uid,
     decodeTextBytes,
     buildDefaultRoles,

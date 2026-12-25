@@ -61,13 +61,54 @@ def default_model_path() -> Path:
     return alt
 
 
-# ---------------------------------------------------------------- 图像 IO（cv2 对中文路径有 bug，走字节缓冲）
+# ---------------------------------------------------------------- 图像 IO（高保真 sRGB 色彩管理 + 4:4:4 零色度压缩）
+
+_SRGB_ICC_BYTES: bytes | None = None
+
+
+def _get_srgb_icc_bytes() -> bytes:
+    """生成并缓存标准 sRGB ICC 色彩配置文件字节，确保导出后各平台色彩一致不发灰。"""
+    global _SRGB_ICC_BYTES
+    if _SRGB_ICC_BYTES is None:
+        try:
+            from PIL import ImageCms
+            prof = ImageCms.createProfile("sRGB")
+            _SRGB_ICC_BYTES = ImageCms.ImageCmsProfile(prof).tobytes()
+        except Exception:
+            _SRGB_ICC_BYTES = b""
+    return _SRGB_ICC_BYTES
+
 
 def read_image_bgr(path: str | Path) -> np.ndarray:
+    """读取图片为 BGR；若原图嵌入 Display P3 / AdobeRGB 等广色域 ICC，自动高精度转换到 sRGB 避免偏灰变色。"""
+    import io
     import cv2
 
     path = Path(path)
     raw = path.read_bytes()
+    try:
+        from PIL import Image, ImageCms
+
+        with Image.open(io.BytesIO(raw)) as pil:
+            icc = pil.info.get("icc_profile")
+            if icc:
+                rgb = pil.convert("RGB")
+                try:
+                    src_prof = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+                    dst_prof = ImageCms.createProfile("sRGB")
+                    rgb = ImageCms.profileToProfile(
+                        rgb,
+                        src_prof,
+                        dst_prof,
+                        renderingIntent=ImageCms.Intent.PERCEPTUAL,
+                        outputMode="RGB",
+                    )
+                except Exception:
+                    pass
+                return cv2.cvtColor(np.asarray(rgb, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+    except Exception:
+        pass
+
     arr = np.frombuffer(raw, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
@@ -75,20 +116,67 @@ def read_image_bgr(path: str | Path) -> np.ndarray:
     return img
 
 
-def write_image(img: np.ndarray, path: str | Path, quality: int = 95) -> None:
+def write_image(img: np.ndarray, path: str | Path, quality: int = 98) -> None:
+    """高保真写图：
+    - JPG/JPEG：强制 4:4:4 无色度抽样（subsampling=0）+ optimize + 嵌入 sRGB ICC，杜绝红粉字糊边和色彩发灰；
+    - PNG：无损压缩 + 嵌入 sRGB ICC；
+    - WebP：quality>=100 启用真无损（lossless=True），其余使用 method=6 高质量 + sRGB ICC。
+    """
+    import io
     import cv2
+    from PIL import Image
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    ext = path.suffix.lower()
+    ext = path.suffix.lower() or ".png"
+    q = int(max(1, min(100, quality)))
+    icc = _get_srgb_icc_bytes()
+
+    try:
+        buf = io.BytesIO()
+        save_kw: dict = {}
+        if img.ndim == 2:
+            # 保留单通道 8-bit 灰度图（例如训练蒙版 PNG），绝不误转为 3 通道 RGB
+            pil = Image.fromarray(img, mode="L")
+        else:
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            pil = Image.fromarray(rgb)
+            if icc:
+                save_kw["icc_profile"] = icc
+
+        if ext in {".jpg", ".jpeg"}:
+            pil.save(
+                buf,
+                format="JPEG",
+                quality=q,
+                subsampling=0,   # 关键：4:4:4 零色度二次抽样，彻底消除红/粉/蓝彩边发糊！
+                optimize=True,
+                **save_kw,
+            )
+            path.write_bytes(buf.getvalue())
+            return
+        if ext == ".png":
+            pil.save(buf, format="PNG", compress_level=4, **save_kw)
+            path.write_bytes(buf.getvalue())
+            return
+        if ext == ".webp":
+            if q >= 100:
+                pil.save(buf, format="WEBP", lossless=True, quality=100, method=6, **save_kw)
+            else:
+                pil.save(buf, format="WEBP", quality=q, method=6, **save_kw)
+            path.write_bytes(buf.getvalue())
+            return
+    except Exception:
+        pass
+
     params: list[int] = []
     if ext in {".jpg", ".jpeg"}:
-        params = [cv2.IMWRITE_JPEG_QUALITY, int(max(1, min(100, quality)))]
+        params = [cv2.IMWRITE_JPEG_QUALITY, q]
     elif ext == ".png":
         params = [cv2.IMWRITE_PNG_COMPRESSION, 3]
     elif ext == ".webp":
-        params = [cv2.IMWRITE_WEBP_QUALITY, int(max(1, min(100, quality)))]
-    ok, buf = cv2.imencode(ext if ext else ".png", img, params)
+        params = [cv2.IMWRITE_WEBP_QUALITY, q]
+    ok, buf = cv2.imencode(ext, img, params)
     if not ok:
         raise ValueError(f"编码失败: {path}")
     path.write_bytes(buf.tobytes())
@@ -427,13 +515,104 @@ def font_dirs() -> list[Path]:
     return [d for d in dirs if d.is_dir()]
 
 
+def bundled_font_dir() -> Path | None:
+    """内置开源精选漫画嵌字字库目录（censor_studio/fonts）。"""
+    for cand in (
+        resource_path("fonts"),
+        Path(__file__).resolve().parent / "fonts",
+    ):
+        if cand.is_dir():
+            return cand
+    return None
+
+
+# 内置开源免费商用漫画嵌字主力字库（SIL OFL 1.1）
+CURATED_BUNDLED_FONTS: list[tuple[str, str, str]] = [
+    ("LXGWMarkerGothic-Regular.ttf", "⭐ 霞鹜漫黑", "日漫马克笔 · 推荐主力对白/拟声词"),
+    ("SweiToothpasteCJKsc-Bold.ttf", "⭐ 狮尾牙膏圆体 Bold", "圆润萌系 · 少女漫/日常对话"),
+    ("SmileySans-Oblique.ttf", "⭐ 得意黑", "微斜冲击 · 情绪爆发/拟声词/标题"),
+    ("LXGWNeoXiHei.ttf", "⭐ 霞鹜新晰黑", "清透屏显黑体 · 复杂底图高清晰"),
+    ("LXGWWenKaiLite-Medium.ttf", "⭐ 霞鹜文楷粗体", "温柔手写 · 内心独白/旁白"),
+]
+
+# 从本机系统字库自动甄选最适合嵌字的少量中文备选（告别 600 个字体翻找地狱）
+CURATED_SYSTEM_FONTS: list[tuple[str, str, str]] = [
+    ("msyhbd.ttc", "💻 微软雅黑粗体", "系统高清晰粗黑"),
+    ("舟方日明体.otf", "💻 舟方日明体", "本机日系明朝 · 悬疑/旁白"),
+    ("Dengb.ttf", "💻 等线粗体", "系统柔和圆角黑体"),
+    ("SIMYOU.TTF", "💻 华文幼圆", "系统圆润幼圆体"),
+    ("msyh.ttc", "💻 微软雅黑", "系统通用黑体"),
+    ("simhei.ttf", "💻 黑体", "系统粗实传统黑体"),
+]
+
+
+def list_curated_fonts() -> list[dict]:
+    """返回面向漫画嵌字精选的少量优质字体（内置开源神字 + 本机优选，共 6~9 款）。"""
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    bdir = bundled_font_dir()
+    if bdir is not None:
+        for fname, display, desc in CURATED_BUNDLED_FONTS:
+            p = bdir / fname
+            if p.exists():
+                key = str(p.resolve()).lower()
+                if key not in seen:
+                    seen.add(key)
+                    out.append({
+                        "name": display,
+                        "label": f"{display} — {desc}",
+                        "desc": desc,
+                        "path": str(p),
+                        "ext": p.suffix.lower(),
+                        "group": "bundled",
+                        "curated": True,
+                        "web_playable": p.suffix.lower() in {".ttf", ".otf", ".woff2"},
+                    })
+
+    sys_dirs = font_dirs()
+    added_sys = 0
+    for fname, display, desc in CURATED_SYSTEM_FONTS:
+        if added_sys >= 4:
+            break
+        found: Path | None = None
+        for d in sys_dirs:
+            cand = d / fname
+            if cand.exists():
+                found = cand
+                break
+        if found is None:
+            continue
+        key = str(found.resolve()).lower()
+        if key not in seen:
+            seen.add(key)
+            added_sys += 1
+            out.append({
+                "name": display,
+                "label": f"{display} — {desc}",
+                "desc": desc,
+                "path": str(found),
+                "ext": found.suffix.lower(),
+                "group": "system",
+                "curated": True,
+                "web_playable": found.suffix.lower() in {".ttf", ".otf"},
+            })
+    return out
+
+
 def list_system_fonts() -> list[tuple[str, str]]:
-    """枚举本地字体，返回 [(显示名, 路径)]，显示名为字体内部名（读不到则用文件名）。"""
+    """枚举本地字体（含内置漫画字库），返回 [(显示名, 路径)]。"""
     from PIL import ImageFont
 
     seen: set[str] = set()
     out: list[tuple[str, str]] = []
-    for d in font_dirs():
+    scan_dirs: list[Path] = []
+    bdir = bundled_font_dir()
+    if bdir is not None:
+        scan_dirs.append(bdir)
+    scan_dirs.extend(font_dirs())
+
+    for d in scan_dirs:
         for p in sorted(d.iterdir()):
             if p.suffix.lower() not in {".ttf", ".ttc", ".otf"}:
                 continue
@@ -451,8 +630,11 @@ def list_system_fonts() -> list[tuple[str, str]]:
 
 
 def default_font_path() -> str:
-    """挑一个常见中文字体作为默认。"""
-    for cand in ("msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc", "Deng.ttf"):
+    """优先使用内置开源漫画字体，找不到再回退系统清晰中文字体。"""
+    curated = list_curated_fonts()
+    if curated:
+        return curated[0]["path"]
+    for cand in ("msyhbd.ttc", "msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc", "Deng.ttf"):
         for d in font_dirs():
             p = d / cand
             if p.exists():

@@ -251,7 +251,7 @@ class MainActivity : AppCompatActivity() {
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "1.0.4"
+        fun getAppVersion(): String = "1.0.5"
 
         @JavascriptInterface
         fun saveImageToGallery(
@@ -264,7 +264,11 @@ class MainActivity : AppCompatActivity() {
                 val bytes = Base64.decode(base64Data, Base64.DEFAULT)
                 val safeName = sanitizeFilename(filename, "image_${System.currentTimeMillis()}.jpg")
                 val safeSub = sanitizeSubdir(albumSubdir)
-                val safeMime = if (mimeType == "image/png") "image/png" else "image/jpeg"
+                val safeMime = when (mimeType) {
+                    "image/png" -> "image/png"
+                    "image/webp" -> "image/webp"
+                    else -> "image/jpeg"
+                }
 
                 val displayPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val relDir = if (safeSub.isNotEmpty()) {
@@ -420,7 +424,11 @@ class MainActivity : AppCompatActivity() {
             return try {
                 val bytes = Base64.decode(base64Data, Base64.DEFAULT)
                 val safeName = sanitizeFilename(filename, "share_${System.currentTimeMillis()}.jpg")
-                val safeMime = if (mimeType == "image/png") "image/png" else "image/jpeg"
+                val safeMime = when (mimeType) {
+                    "image/png" -> "image/png"
+                    "image/webp" -> "image/webp"
+                    else -> "image/jpeg"
+                }
                 val shareDir = File(cacheDir, "shared").apply { mkdirs() }
                 // 清理旧缓存分享文件
                 shareDir.listFiles()?.forEach { old ->

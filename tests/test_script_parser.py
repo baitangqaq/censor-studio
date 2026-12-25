@@ -241,6 +241,63 @@ prompt: 1girl, magic_staff
             self.assertFalse(any(bad in t for t in enabled_nars), f"误把结构标头 {bad} 识别为补充旁白: {enabled_nars}")
         self.assertTrue(any(t.startswith("19:00") for t in enabled_nars))
 
+    def test_high_fidelity_444_jpeg_and_lossless_webp_export(self):
+        import tempfile
+        import numpy as np
+        from PIL import Image
+        import censor_core as core
+
+        # 构造高饱和红粉与青蓝交界测试图（4:2:0 压缩最容易色彩发糊发暗的场景）
+        img = np.zeros((128, 128, 3), dtype=np.uint8)
+        img[:, :64] = (127, 59, 255)   # BGR 亮粉红 #FF3B7F
+        img[:, 64:] = (235, 99, 37)    # BGR 鲜蓝 #2563EB
+
+        with tempfile.TemporaryDirectory() as td:
+            jpg_p = Path(td) / "out.jpg"
+            webp_p = Path(td) / "out.webp"
+            core.write_image(img, jpg_p, quality=98)
+            core.write_image(img, webp_p, quality=100)
+
+            # 检查 JPEG 是否为 4:4:4（零色度抽样）且嵌入了 ICC Profile
+            with Image.open(jpg_p) as pil_jpg:
+                self.assertTrue(bool(pil_jpg.info.get("icc_profile")), "JPEG 应嵌入 sRGB ICC Profile")
+                # Pillow 4:4:4 JPEG 的 quantization/sampling：验证导出后高饱和红粉误差极小
+                arr = np.asarray(pil_jpg.convert("RGB"), dtype=np.int16)
+                # 左半边应极接近 RGB(255, 59, 127)
+                mean_diff = np.abs(arr[:, 10:54] - np.array([255, 59, 127], dtype=np.int16)).mean()
+                self.assertLess(mean_diff, 3.0, f"4:4:4 高保真 JPG 色彩漂移过大: {mean_diff}")
+
+            # WebP quality=100 应为像素级真无损
+            back_webp = core.read_image_bgr(webp_p)
+            self.assertEqual(int(np.abs(back_webp.astype(np.int16) - img.astype(np.int16)).max()), 0)
+
+    def test_curated_fonts_and_comic_halo_readability(self):
+        import numpy as np
+        import censor_core as core
+        import brush_censor
+
+        curated = core.list_curated_fonts()
+        self.assertGreaterEqual(len(curated), 5)
+        self.assertLessEqual(len(curated), 10)
+        self.assertTrue(any(f["group"] == "bundled" for f in curated))
+        self.assertTrue(Path(core.default_font_path()).exists())
+
+        # 在纯白背景上渲染白描边浅黄文字：comic 档应自动绘制外层暗投影使轮廓清晰可见
+        white_bg = np.full((320, 600, 3), 255, dtype=np.uint8)
+        res_clean = white_bg.copy()
+        res_comic = white_bg.copy()
+        brush_censor.draw_text_box_enhanced(
+            res_clean, [60, 80, 540, 240], "测试清晰度！", core.default_font_path(),
+            size=48, color="#FFFFFF", stroke=True, stroke_color="#FFFFFF", style_preset="clean"
+        )
+        brush_censor.draw_text_box_enhanced(
+            res_comic, [60, 80, 540, 240], "测试清晰度！", core.default_font_path(),
+            size=48, color="#FFFFFF", stroke=True, stroke_color="#FFFFFF", style_preset="comic"
+        )
+        # 纯白字+白描边在纯白底上，clean 档几乎不可见，而 comic 档的柔和外暗投影应明显可见！
+        self.assertEqual(int(res_clean.min()), 255)
+        self.assertLess(int(res_comic.min()), 190, "comic 档外层柔暗投影未生效")
+
 
 if __name__ == "__main__":
     unittest.main()
