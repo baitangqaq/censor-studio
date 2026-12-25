@@ -82,19 +82,19 @@ def build_cost_map(img_bgr: np.ndarray, work_max_side: int = 320) -> tuple[np.nd
 
     # 人物躯干中心椭圆
     body_prior = np.exp(-(((nx - 0.50) / 0.30) ** 2 + ((ny - 0.52) / 0.36) ** 2))
-    # 人物面部高频区（中上轴）额外保护
-    face_prior = np.exp(-(((nx - 0.50) / 0.22) ** 2 + ((ny - 0.28) / 0.18) ** 2))
+    # 人物面部/帽檐高频区（中上轴）额外强保护，减少压到头饰/帽檐的不适位置
+    face_prior = np.exp(-(((nx - 0.50) / 0.25) ** 2 + ((ny - 0.28) / 0.20) ** 2))
 
-    # 紧贴图像四边极边缘（<2%）轻微惩罚，避免文字贴边难看
+    # 画面四边保留舒适呼吸留白（约 3.2%），避免字框死死顶边难看
     edge_penalty = np.zeros((sh, sw), dtype=np.float32)
-    margin_x = max(2, int(sw * 0.02))
-    margin_y = max(2, int(sh * 0.02))
-    edge_penalty[:margin_y, :] = 0.6
-    edge_penalty[-margin_y:, :] = 0.6
-    edge_penalty[:, :margin_x] = 0.6
-    edge_penalty[:, -margin_x:] = 0.6
+    margin_x = max(3, int(sw * 0.032))
+    margin_y = max(3, int(sh * 0.032))
+    edge_penalty[:margin_y, :] = 1.15
+    edge_penalty[-margin_y:, :] = 1.15
+    edge_penalty[:, :margin_x] = 1.15
+    edge_penalty[:, -margin_x:] = 1.15
 
-    cost = 0.45 * grad + 0.35 * var + 0.55 * body_prior + 0.70 * face_prior + edge_penalty
+    cost = 0.45 * grad + 0.35 * var + 0.55 * body_prior + 0.95 * face_prior + edge_penalty
 
     # 4. 检测到的人脸直接叠加极高保护惩罚
     faces = _detect_faces_norm(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))

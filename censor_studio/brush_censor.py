@@ -235,6 +235,93 @@ def _is_light_hex(color: str) -> bool:
         return True
 
 
+def _tokens_width_spaced(draw, tokens, main_font, emoji_font, emoji_px: int, letter_gap: float) -> float:
+    w = 0.0
+    vis = 0
+    for kind, val in tokens:
+        if kind == "emoji":
+            w += emoji_px
+            vis += 1
+        elif kind == "emoji_font" and emoji_font is not None:
+            w += draw.textlength(val, font=emoji_font)
+            vis += 1
+        elif ord(val) not in core._ZERO_WIDTH:
+            w += draw.textlength(val, font=main_font)
+            vis += 1
+    if vis > 1 and letter_gap > 0:
+        w += letter_gap * (vis - 1)
+    return w
+
+
+def _wrap_tokens_spaced(draw, text: str, main_font, emoji_font, emoji_px: int, max_width: int, letter_gap: float) -> list[list[tuple[str, str]]]:
+    lines: list[list[tuple[str, str]]] = []
+    for para in text.split("\n"):
+        tokens = core._tokenize_emoji(para)
+        cur: list[tuple[str, str]] = []
+        cur_w = 0.0
+        for tok in tokens:
+            kind, val = tok
+            if kind == "emoji":
+                w_tok = emoji_px
+            elif kind == "emoji_font" and emoji_font is not None:
+                w_tok = draw.textlength(val, font=emoji_font)
+            elif ord(val) in core._ZERO_WIDTH:
+                w_tok = 0.0
+            else:
+                w_tok = draw.textlength(val, font=main_font)
+            extra = letter_gap if (cur and w_tok > 0) else 0.0
+            if cur and cur_w + extra + w_tok > max_width:
+                lines.append(cur)
+                cur = [] if val == " " else [tok]
+                cur_w = 0.0 if val == " " else w_tok
+            else:
+                cur.append(tok)
+                cur_w += extra + w_tok
+        lines.append(cur)
+    return lines or [[("text", "")]]
+
+
+def _fill_stroke_pinholes(sm_np: np.ndarray, fsize: int, sw: int) -> np.ndarray:
+    """清除描边外轮廓内部讨厌的碎小黑点与窄缝（Pin-hole Closing + Small Hole Fill）：
+    - 保留外部丝滑圆润轮廓；
+    - 自动填实字内与笔画交错处透出底色的密密麻麻小黑洞；
+    - 避免把超大开放外轮廓误填成实心块。
+    """
+    if sm_np.size == 0 or not np.any(sm_np):
+        return sm_np
+    k_close = max(3, int(round(sw * 0.85)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close))
+    closed = cv2.morphologyEx(sm_np, cv2.MORPH_CLOSE, kernel)
+
+    bin_mask = (closed >= 128).astype(np.uint8)
+    inv = 1 - bin_mask
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
+    bg_label = int(labels[0, 0])
+    max_hole_area = int((fsize * 0.42) ** 2)
+    min_dim_thresh = max(4, int(round(fsize * 0.24)))
+
+    hole_fill = np.zeros_like(sm_np)
+    has_holes = False
+    for lbl in range(1, num_labels):
+        if lbl == bg_label:
+            continue
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        bw_h = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh_h = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if area <= max_hole_area or min(bw_h, bh_h) <= min_dim_thresh:
+            hole_fill[labels == lbl] = 255
+            has_holes = True
+
+    out = sm_np.copy()
+    if has_holes:
+        hole_fill = cv2.dilate(hole_fill, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        out = np.maximum(out, hole_fill)
+    # 轻微平滑弥合极细裂缝且不膨胀外部边缘
+    eroded_close = cv2.erode(closed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    out = np.maximum(out, eroded_close)
+    return out
+
+
 def draw_text_box_enhanced(
     img_bgr: np.ndarray,
     box: Sequence[float],
@@ -249,14 +336,15 @@ def draw_text_box_enhanced(
     bg_enabled: bool = False,
     bg_color: str = "#111827",
     bg_opacity: float = 0.72,
-    line_spacing: float = 1.24,
+    line_spacing: float = 1.28,
     style_preset: str = "comic",
 ) -> dict:
-    """增强版专业漫画嵌字渲染：
-    - comic（默认）：饱满圆润外描边 + 自适应柔和外暗投影（白边在纯白皮肤/床单上也清晰弹起）；
-    - bold：超粗醒目描边 + 强化外阴影，专治高对比复杂画面；
-    - card：柔和雾面半透底框保底 + 清晰描边；
-    - clean：轻量单层描边，无外投影。
+    """增强版专业漫画嵌字渲染（2× 超采样 + 严格整行分层 + 针孔小黑洞填平 + 微字距）：
+    - 彻底消除逐字描边互啃笔画与汉字内部碎小黑点；
+    - comic（默认）：干净丝滑贴纸式描边 + 外围柔和暗投影；
+    - bold：加厚醒目描边 + 强化外影；
+    - card：柔雾半透圆角底框保底 + 清晰描边；
+    - clean：清爽细描边，无外投影。
     """
     from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -299,6 +387,7 @@ def draw_text_box_enhanced(
     max_canvas_h = max(32, img_h - 16)
     pad_x = max(10, size // 3) if eff_bg_enabled else max(6, size // 5)
     pad_y = max(8, size // 4) if eff_bg_enabled else max(4, size // 5)
+    letter_gap = max(1.0, round(size * 0.045, 2))
 
     while True:
         font = ImageFont.truetype(font_path, size)
@@ -306,24 +395,23 @@ def draw_text_box_enhanced(
         emoji_px = size + max(1, size // 8)
         pad_x = max(10, size // 3) if eff_bg_enabled else max(6, size // 5)
         pad_y = max(8, size // 4) if eff_bg_enabled else max(4, size // 5)
+        letter_gap = max(1.0, round(size * 0.045, 2))
 
-        # 尊重用户设定的字号：若字框偏窄，允许自动放宽换行宽；仅当超出整张图尺寸时才缩放字号
         eff_bw = min(max_canvas_w, max(bw, int(size * 4.5) + pad_x * 2))
         avail_w = max(16, eff_bw - pad_x * 2)
-        lines = core._wrap_tokens(odraw, text, font, emoji_font, emoji_px, avail_w)
+        lines = _wrap_tokens_spaced(odraw, text, font, emoji_font, emoji_px, avail_w, letter_gap)
         asc, desc = font.getmetrics()
         if emoji_font is not None:
             ea, ed = emoji_font.getmetrics()
             asc, desc = max(asc, ea), max(desc, ed)
         line_h = max(asc + desc, emoji_px)
         total_h = int(line_h * line_spacing * (len(lines) - 1)) + line_h
-        widest = max((core._tokens_width(odraw, ln, font, emoji_font, emoji_px) for ln in lines), default=0)
+        widest = max((_tokens_width_spaced(odraw, ln, font, emoji_font, emoji_px, letter_gap) for ln in lines), default=0)
         if (total_h <= max_canvas_h - pad_y * 2 and widest <= max_canvas_w - pad_x * 2) or size <= 10:
             break
         size -= 2
         shrunk = True
 
-    # 按中心点定位并钳制在画面内，确保大字号不会裁出画布外
     draw_w = max(bw, min(max_canvas_w, int(widest) + pad_x * 2))
     draw_h = max(bh, min(max_canvas_h, total_h + pad_y * 2))
     dx1 = int(round(max(8.0, min(img_w - 8.0 - draw_w, cx - draw_w / 2.0))))
@@ -347,84 +435,107 @@ def draw_text_box_enhanced(
         border_rgba = (255, 255, 255, 42) if preset == "card" else None
         odraw.rounded_rectangle([bx1, by1, bx2, by2], radius=radius, fill=bg_rgba, outline=border_rgba, width=1 if border_rgba else 0)
 
-    # 专业漫画描边粗细（相对字号比例自适配，避免大字描边太薄或小字糊死）
-    preset_mult = {"comic": 1.0, "bold": 1.38, "card": 0.92, "clean": 0.72}.get(preset, 1.0)
-    ratio = max(0.5, min(2.2, float(stroke_width_ratio or 1.0))) * preset_mult
-    stroke_w = max(2, int(round(size * 0.14 * ratio))) if stroke else 0
-
-    # 先计算每行每个字符的精确绘制坐标，便于局部阴影层与文字层复用
+    # 精确计算每行各 token 位置（含微字距）
     glyph_runs: list[tuple[str, str, float, float]] = []
-    y = dy1 + (draw_h - total_h) // 2
+    y = dy1 + (draw_h - total_h) / 2.0
     for ln in lines:
-        w_ln = core._tokens_width(odraw, ln, font, emoji_font, emoji_px)
+        w_ln = _tokens_width_spaced(odraw, ln, font, emoji_font, emoji_px, letter_gap)
         if align == "left":
             tx = dx1 + pad_x
         elif align == "right":
             tx = dx2 - pad_x - w_ln
         else:
-            tx = dx1 + (draw_w - w_ln) / 2
+            tx = dx1 + (draw_w - w_ln) / 2.0
         for kind, val in ln:
             if kind == "emoji" and have_apple:
                 glyph_runs.append(("emoji", val, tx, y))
-                tx += emoji_px
+                tx += emoji_px + letter_gap
             elif kind == "emoji_font" and emoji_font is not None:
                 glyph_runs.append(("emoji_font", val, tx, y))
-                tx += odraw.textlength(val, font=emoji_font)
+                tx += odraw.textlength(val, font=emoji_font) + letter_gap
             elif ord(val) not in core._ZERO_WIDTH:
                 glyph_runs.append(("text", val, tx, y))
-                tx += odraw.textlength(val, font=font)
-        y += int(line_h * line_spacing)
+                tx += odraw.textlength(val, font=font) + letter_gap
+        y += line_h * line_spacing
 
-    # 自适应柔和外投影（局部 ROI 模糊，毫秒级开销；彻底解决白边叠在白底发虚的问题）
-    use_halo = bool(stroke) and preset in {"comic", "bold"} and not eff_bg_enabled
-    if use_halo and glyph_runs:
-        blur_r = max(1.8, min(10.0, size * (0.095 if preset == "bold" else 0.075)))
-        sh_dy = max(1, int(round(size * 0.04)))
-        sh_sw = stroke_w + max(1, int(round(size * (0.045 if preset == "bold" else 0.03))))
-        halo_pad = int(blur_r * 3 + sh_sw + sh_dy + 8)
-        rx1 = max(0, dx1 - halo_pad)
-        ry1 = max(0, dy1 - halo_pad)
-        rx2 = min(img_w, dx2 + halo_pad)
-        ry2 = min(img_h, dy1 + draw_h + halo_pad)
-        if rx2 > rx1 and ry2 > ry1:
-            sh_img = Image.new("RGBA", (rx2 - rx1, ry2 - ry1), (0, 0, 0, 0))
-            sh_draw = ImageDraw.Draw(sh_img)
-            light_stroke = _is_light_hex(stroke_color)
-            if light_stroke:
-                sh_alpha = 175 if preset == "bold" else 142
-                sh_rgba = (15, 23, 42, sh_alpha)
-            else:
-                sh_alpha = 135 if preset == "bold" else 105
-                sh_rgba = (0, 0, 0, sh_alpha)
-            for kind, val, tx, ty in glyph_runs:
-                if kind == "text":
-                    sh_draw.text(
-                        (tx - rx1, ty - ry1 + sh_dy),
-                        val,
-                        font=font,
-                        fill=sh_rgba,
-                        stroke_width=sh_sw,
-                        stroke_fill=sh_rgba,
-                    )
-            sh_img = sh_img.filter(ImageFilter.GaussianBlur(radius=blur_r))
-            overlay.alpha_composite(sh_img, (rx1, ry1))
+    # 2× 超采样局部文字分层渲染：先整行描边 + 针孔填平 -> 外围柔影 -> 顶层完整字芯！
+    text_runs = [(val, tx, ty) for kind, val, tx, ty in glyph_runs if kind == "text"]
+    if text_runs:
+        preset_mult = {"comic": 1.0, "bold": 1.32, "card": 0.90, "clean": 0.72}.get(preset, 1.0)
+        ratio = max(0.5, min(2.2, float(stroke_width_ratio or 1.0))) * preset_mult
+        ss = 2
+        fsize_hi = size * ss
+        font_hi = ImageFont.truetype(font_path, fsize_hi)
+        sw_hi = max(2, int(round(fsize_hi * 0.105 * ratio))) if stroke else 0
 
-    # 绘制清晰饱满的描边 + 字芯 + Emoji
+        pad_1x = max(12, int(round((sw_hi / ss) * 2 + size * 0.45)))
+        rx1 = max(0, int(dx1 - pad_1x))
+        ry1 = max(0, int(dy1 - pad_1x))
+        rx2 = min(img_w, int(dx2 + pad_1x))
+        ry2 = min(img_h, int(dy1 + draw_h + pad_1x))
+        rw = max(2, rx2 - rx1)
+        rh = max(2, ry2 - ry1)
+        cw = rw * ss
+        ch = rh * ss
+
+        fill_mask = Image.new("L", (cw, ch), 0)
+        fm_draw = ImageDraw.Draw(fill_mask)
+        stroke_mask = Image.new("L", (cw, ch), 0) if stroke else None
+        sm_draw = ImageDraw.Draw(stroke_mask) if stroke_mask is not None else None
+
+        for val, tx, ty in text_runs:
+            hx = (tx - rx1) * ss
+            hy = (ty - ry1) * ss
+            if sm_draw is not None:
+                sm_draw.text((hx, hy), val, font=font_hi, fill=255, stroke_width=sw_hi, stroke_fill=255)
+            fm_draw.text((hx, hy), val, font=font_hi, fill=255)
+
+        layer_hi = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+
+        if stroke_mask is not None:
+            sm_np = np.array(stroke_mask, dtype=np.uint8)
+            sm_clean = _fill_stroke_pinholes(sm_np, fsize_hi, sw_hi)
+
+            # 自适应外围柔暗投影（仅作用于已经填平黑洞的干净外廓之外！）
+            use_halo = preset in {"comic", "bold"} and not eff_bg_enabled
+            if use_halo:
+                light_stroke = _is_light_hex(stroke_color)
+                if light_stroke:
+                    sh_scale = 0.62 if preset == "bold" else 0.46
+                    sh_rgb = (15, 23, 42)
+                else:
+                    sh_scale = 0.48 if preset == "bold" else 0.36
+                    sh_rgb = (0, 0, 0)
+                blur_r = max(2.2, min(14.0, fsize_hi * (0.095 if preset == "bold" else 0.075)))
+                sh_mask = Image.fromarray(
+                    np.clip(sm_clean.astype(np.float32) * sh_scale, 0, 255).astype(np.uint8),
+                    mode="L",
+                ).filter(ImageFilter.GaussianBlur(radius=blur_r))
+                sh_layer = Image.new("RGBA", (cw, ch), (*sh_rgb, 255))
+                sh_layer.putalpha(sh_mask)
+                dy_sh = max(2, int(round(fsize_hi * 0.038)))
+                layer_hi.alpha_composite(sh_layer, (0, dy_sh))
+
+            sc_rgba = _parse_hex_rgba(stroke_color, 255)
+            st_layer = Image.new("RGBA", (cw, ch), (*sc_rgba[:3], 255))
+            st_layer.putalpha(Image.fromarray(sm_clean, mode="L"))
+            layer_hi.alpha_composite(st_layer)
+
+        fc_rgba = _parse_hex_rgba(color, 255)
+        fl_layer = Image.new("RGBA", (cw, ch), (*fc_rgba[:3], 255))
+        fl_layer.putalpha(fill_mask)
+        layer_hi.alpha_composite(fl_layer)
+
+        layer_1x = layer_hi.resize((rw, rh), Image.LANCZOS)
+        overlay.alpha_composite(layer_1x, (rx1, ry1))
+
+    # 独立贴回 Emoji 图标
     for kind, val, tx, ty in glyph_runs:
         if kind == "emoji" and have_apple:
             em = core._emoji_image(val, emoji_px)
             overlay.paste(em, (int(tx), int(ty + (line_h - emoji_px) / 2)), em)
         elif kind == "emoji_font" and emoji_font is not None:
             odraw.text((tx, ty), val, font=emoji_font, embedded_color=True)
-        elif kind == "text":
-            odraw.text(
-                (tx, ty),
-                val,
-                font=font,
-                fill=color,
-                stroke_width=stroke_w,
-                stroke_fill=stroke_color,
-            )
 
     composed = Image.alpha_composite(pil, overlay).convert("RGB")
     img_bgr[:] = cv2.cvtColor(np.array(composed), cv2.COLOR_RGB2BGR)

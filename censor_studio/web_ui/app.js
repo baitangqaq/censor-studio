@@ -1103,44 +1103,72 @@
       }
     }
 
-    // 绘制专业漫画级文字（饱满圆润描边 + 自适应柔和外投影，复杂底图也一眼看清）
+    // 绘制专业漫画级文字（微字距 + 整行严格分层 + 针孔填平 + 外廓柔影，杜绝啃字与内部小黑点）
     ctx.textBaseline = "top";
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     ctx.miterLimit = 2;
     const startY = dy1 + (drawH - totalH) / 2 + (lineH - fontSizePx) * 0.25;
     const useHalo = Boolean(st.stroke) && (preset === "comic" || preset === "bold") && !effBgEnabled;
-    const strokeLineW = Math.max(2, fontSizePx * 0.28 * strokeScale * presetMult);
+    const strokeLineW = Math.max(2, fontSizePx * 0.21 * strokeScale * presetMult);
+    const letterGap = Math.max(0.5, fontSizePx * 0.045);
     const hexS = (st.strokeColor || "#FFFFFF").replace("#", "");
     const sr = parseInt(hexS.slice(0, 2) || "ff", 16);
     const sg = parseInt(hexS.slice(2, 4) || "ff", 16);
     const sb = parseInt(hexS.slice(4, 6) || "ff", 16);
     const isLightStroke = (0.299 * sr + 0.587 * sg + 0.114 * sb) >= 150;
 
+    // 预计算整块文字的字符坐标，确保先整块描边、再整块字芯（绝不互啃笔画）
+    const placedChars = [];
     lines.forEach((ln, idx) => {
-      const lw = ctx.measureText(ln).width;
+      const chars = Array.from(ln);
+      const charWs = chars.map((ch) => ctx.measureText(ch).width);
+      const lw = charWs.reduce((a, b) => a + b, 0) + letterGap * Math.max(0, chars.length - 1);
       let tx = dx1 + (drawW - lw) / 2;
       if (st.align === "left") tx = dx1 + padX;
       else if (st.align === "right") tx = dx2 - padX - lw;
       const ty = startY + idx * lineH;
-      if (st.stroke) {
+      chars.forEach((ch, ci) => {
+        placedChars.push({ ch, x: tx, y: ty });
+        tx += charWs[ci] + letterGap;
+      });
+    });
+
+    if (st.stroke && placedChars.length) {
+      // 第 1 遍：整块柔和外投影
+      if (useHalo) {
         ctx.save();
-        if (useHalo) {
-          ctx.shadowColor = isLightStroke
-            ? (preset === "bold" ? "rgba(15, 23, 42, 0.72)" : "rgba(15, 23, 42, 0.56)")
-            : (preset === "bold" ? "rgba(0, 0, 0, 0.58)" : "rgba(0, 0, 0, 0.42)");
-          ctx.shadowBlur = Math.max(2, fontSizePx * (preset === "bold" ? 0.19 : 0.14));
-          ctx.shadowOffsetX = 0;
-          ctx.shadowOffsetY = Math.max(1, fontSizePx * 0.04);
-        }
+        ctx.shadowColor = isLightStroke
+          ? (preset === "bold" ? "rgba(15, 23, 42, 0.62)" : "rgba(15, 23, 42, 0.46)")
+          : (preset === "bold" ? "rgba(0, 0, 0, 0.48)" : "rgba(0, 0, 0, 0.36)");
+        ctx.shadowBlur = Math.max(2, fontSizePx * (preset === "bold" ? 0.18 : 0.14));
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = Math.max(1, fontSizePx * 0.038);
         ctx.lineWidth = strokeLineW;
         ctx.strokeStyle = st.strokeColor;
-        ctx.strokeText(ln, tx, ty);
+        placedChars.forEach((c) => ctx.strokeText(c.ch, c.x, c.y));
         ctx.restore();
       }
-      ctx.fillStyle = st.color;
-      ctx.fillText(ln, tx, ty);
-    });
+      // 第 2 遍：干净描边 + 轻微十字填平字内细缝，避免出现讨厌的小黑点
+      ctx.save();
+      ctx.lineWidth = strokeLineW;
+      ctx.strokeStyle = st.strokeColor;
+      ctx.fillStyle = st.strokeColor;
+      const seal = Math.max(0.6, strokeLineW * 0.18);
+      if (strokeLineW >= 3.5) {
+        for (const [ox, oy] of [[-seal, 0], [seal, 0], [0, -seal], [0, seal]]) {
+          placedChars.forEach((c) => ctx.strokeText(c.ch, c.x + ox, c.y + oy));
+        }
+      }
+      placedChars.forEach((c) => {
+        ctx.strokeText(c.ch, c.x, c.y);
+        ctx.fillText(c.ch, c.x, c.y);
+      });
+      ctx.restore();
+    }
+    // 第 3 遍：顶层完整锐利字芯
+    ctx.fillStyle = st.color;
+    placedChars.forEach((c) => ctx.fillText(c.ch, c.x, c.y));
 
     // 在「选/调字框」模式下，未选中框也画淡提示框便于发现与点选
     if (isSelected || app.tool === "select" || app.tool === "newbox") {
