@@ -404,6 +404,10 @@
       }
     }
     if ($("upscaleEnabledCheck")) $("upscaleEnabledCheck").checked = Boolean(c.upscale_enabled);
+    const upSc = Math.max(1.0, Math.min(2.0, Number(c.upscale_scale ?? 1.4)));
+    if ($("upscaleScaleSlider")) $("upscaleScaleSlider").value = upSc.toFixed(2);
+    if ($("upscaleScaleVal")) $("upscaleScaleVal").textContent = `${upSc.toFixed(2)}×`;
+    if (typeof window.updateUpscaleScaleHint === "function") window.updateUpscaleScaleHint(upSc);
     if ($("upscaleDeviceText")) $("upscaleDeviceText").textContent = (app.upscalerInfo?.device?.label) || "就绪";
 
     // 保存与水印
@@ -2564,6 +2568,7 @@
       const autoRenumber = $("autoRenumberCheck").checked;
       const doUpscale = Boolean($("upscaleEnabledCheck")?.checked);
       const upModel = $("upscaleModelSelect")?.value || "";
+      const upScale = Math.max(1.0, Math.min(2.0, Number($("upscaleScaleSlider")?.value || app.config.upscale_scale || 1.4)));
       const start = await apiPost("/api/export/batch", {
         output_dir: app.config.output_dir,
         indices: selectedIndices,
@@ -2571,10 +2576,11 @@
         auto_renumber: autoRenumber,
         upscale_enabled: doUpscale,
         upscale_model: upModel,
+        upscale_scale: upScale,
       });
       const task = await pollTask(
         start.task_id,
-        `🚀 正在批量导出 ${selectedIndices.length} 张${doUpscale ? "（含 2× 高清放大）" : ""}...`
+        `🚀 正在批量导出 ${selectedIndices.length} 张${doUpscale ? `（含 ${upScale.toFixed(2)}× 高清放大）` : ""}...`
       );
       const st = await apiGet("/api/state");
       applyGlobalState(st, true);
@@ -3275,13 +3281,51 @@
       scheduleBoxesSave();
     });
 
-    // 高清放大设置与预览
+    // 高清放大设置与预览（支持 1.00× ~ 2.00× 自由调控）
+    function updateUpscaleScaleHint(scVal) {
+      const sc = Math.max(1.0, Math.min(2.0, Number(scVal) || 1.4));
+      if ($("upscaleScaleVal")) $("upscaleScaleVal").textContent = `${sc.toFixed(2)}×`;
+      const area = (sc * sc).toFixed(2);
+      const hintEl = $("upscaleSizeHint");
+      if (hintEl) {
+        if (app.imgW > 0 && app.imgH > 0) {
+          const nw = Math.round(app.imgW * sc);
+          const nh = Math.round(app.imgH * sc);
+          hintEl.textContent = `(${nw}×${nh} · 约 ${area}× 像素)`;
+        } else {
+          hintEl.textContent = `(约 ${area}× 像素 · 1.4× 适配 Pixiv 90张/200MB)`;
+        }
+      }
+      document.querySelectorAll(".upscale-preset-btn").forEach((btn) => {
+        const match = Math.abs(Number(btn.dataset.scale) - sc) < 0.01;
+        btn.classList.toggle("btn-primary", match);
+      });
+    }
+    window.updateUpscaleScaleHint = updateUpscaleScaleHint;
+
     $("upscaleEnabledCheck").addEventListener("change", (e) => {
       saveConfigPatch({ upscale_enabled: e.target.checked });
-      toast(e.target.checked ? "已开启：导出时将自动先 2× 高清放大底图再矢量嵌字" : "已关闭导出高清放大", "info", 2200);
+      const sc = Number($("upscaleScaleSlider")?.value || app.config.upscale_scale || 1.4);
+      toast(e.target.checked ? `已开启：导出时将自动先 ${sc.toFixed(2)}× 高清放大底图再矢量嵌字` : "已关闭导出高清放大", "info", 2200);
     });
     $("upscaleModelSelect").addEventListener("change", (e) => {
       saveConfigPatch({ upscale_model: e.target.value });
+    });
+    $("upscaleScaleSlider")?.addEventListener("input", (e) => {
+      updateUpscaleScaleHint(e.target.value);
+    });
+    $("upscaleScaleSlider")?.addEventListener("change", (e) => {
+      const sc = Math.max(1.0, Math.min(2.0, Number(e.target.value) || 1.4));
+      updateUpscaleScaleHint(sc);
+      saveConfigPatch({ upscale_scale: sc });
+    });
+    document.querySelectorAll(".upscale-preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sc = Number(btn.dataset.scale || 1.4);
+        if ($("upscaleScaleSlider")) $("upscaleScaleSlider").value = sc.toFixed(2);
+        updateUpscaleScaleHint(sc);
+        saveConfigPatch({ upscale_scale: sc });
+      });
     });
     $("btnPreviewUpscale").addEventListener("click", async () => {
       if (app.curIdx < 0) {
@@ -3290,22 +3334,23 @@
       }
       if (!await flushEdits()) return;
       const model = $("upscaleModelSelect").value || "";
-      setStatus("正在用本地 AI 模型执行 2× 高清放大预览，请稍候...");
-      toast("正在生成 2× 放大对比预览...", "info", 2000);
+      const sc = Math.max(1.0, Math.min(2.0, Number($("upscaleScaleSlider")?.value || app.config.upscale_scale || 1.4)));
+      setStatus(`正在用本地 AI 模型执行 ${sc.toFixed(2)}× 高清放大预览，请稍候...`);
+      toast(`正在生成 ${sc.toFixed(2)}× 放大对比预览...`, "info", 2000);
       try {
         const img = new Image();
         await new Promise((resolve, reject) => {
           img.onload = () => { app.curImgEl = img; resolve(); };
           img.onerror = () => reject(new Error("放大预览生成失败"));
-          img.src = `/api/image/${app.curIdx}?layer=upscaled&model=${encodeURIComponent(model)}&t=${Date.now()}`;
+          img.src = `/api/image/${app.curIdx}?layer=upscaled&model=${encodeURIComponent(model)}&scale=${sc.toFixed(2)}&t=${Date.now()}`;
         });
         app.realPreviewMode = true;
         $("realPreviewBanner").classList.remove("hidden");
         $("realPreviewBanner").querySelector("span").textContent =
-          `✨ 当前为 2× 高清放大真机预览（${img.naturalWidth}×${img.naturalHeight} px · 可滚轮放大细看发丝与锐度）`;
+          `✨ 当前为 ${sc.toFixed(2)}× 高清放大真机预览（${img.naturalWidth}×${img.naturalHeight} px · 可滚轮放大细看发丝与锐度）`;
         brushCursor.style.display = "none";
         renderCanvas();
-        setStatus(`2× 高清放大预览就绪：${img.naturalWidth} × ${img.naturalHeight} px`);
+        setStatus(`${sc.toFixed(2)}× 高清放大预览就绪：${img.naturalWidth} × ${img.naturalHeight} px`);
       } catch (e) {
         toast(`放大预览失败: ${e.message}`, "error");
         setStatus("就绪");

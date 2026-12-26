@@ -116,6 +116,7 @@ DEFAULT_WEB_CONFIG: dict[str, Any] = {
     "llm_polish_strength": "light",
     "upscale_enabled": False,
     "upscale_model": "2x-AnimeSharpV4_Fast_RCAN_PU.safetensors",
+    "upscale_scale": 1.4,
     # 训练数据集手动留存（默认彻底关闭）
     "dataset_enabled": False,
     "dataset_dir": "",
@@ -181,7 +182,7 @@ def _format_output_filename(template: str, orig_path: Path, counter: int, ext: s
 
 # 仅跟踪会改变成品内容的设置。画笔、撤销预算和自动递增的文件名序号不影响已存标记。
 RENDER_KEYS = {
-    "format", "quality", "upscale_enabled", "upscale_model",
+    "format", "quality", "upscale_enabled", "upscale_model", "upscale_scale",
     "text_font", "text_size", "text_color", "text_stroke", "text_align",
     "text_style_preset", "text_stroke_scale",
     "wm_enabled", "wm_path", "wm_position", "wm_opacity", "wm_scale",
@@ -780,15 +781,21 @@ class StudioState:
             )
 
     def compose_for_output(self, snap: OutputSnapshot, upscale: bool = False,
-                           upscale_model: str | None = None) -> np.ndarray:
+                           upscale_model: str | None = None,
+                           upscale_scale: float | None = None) -> np.ndarray:
         work = snap.work
         boxes = copy.deepcopy(snap.boxes)
         rmap = copy.deepcopy(snap.roles)
         if upscale:
             mp = self._resolve_upscaler_path(upscale_model or snap.config.get("upscale_model"))
+            raw_sc = snap.config.get("upscale_scale", 1.4) if upscale_scale is None else upscale_scale
+            try:
+                target_sc = max(1.0, min(2.0, float(raw_sc)))
+            except Exception:
+                target_sc = 1.4
             if mp is not None:
-                work, sc = self.upscaler.upscale_bgr(work, mp)
-                if sc > 1:
+                work, sc = self.upscaler.upscale_bgr(work, mp, out_scale=target_sc)
+                if abs(sc - 1.0) > 1e-3:
                     for b in boxes:
                         if b.get("box") and len(b["box"]) >= 4:
                             b["box"] = [int(round(v * sc)) for v in b["box"]]
@@ -889,9 +896,12 @@ class StudioState:
         template_override: str | None = None,
         upscale: bool | None = None,
         upscale_model: str | None = None,
+        upscale_scale: float | None = None,
     ) -> tuple[Path, bool, int]:
         do_up = bool(snap.config.get("upscale_enabled", False)) if upscale is None else bool(upscale)
-        composed = self.compose_for_output(snap, upscale=do_up, upscale_model=upscale_model)
+        composed = self.compose_for_output(
+            snap, upscale=do_up, upscale_model=upscale_model, upscale_scale=upscale_scale
+        )
         fmt = str(snap.config.get("format", "jpg")).lower()
         ext = "png" if fmt == "png" else ("webp" if fmt == "webp" else "jpg")
         quality = int(snap.config.get("quality", 98))
@@ -916,6 +926,7 @@ class StudioState:
         template_override: str | None = None,
         upscale: bool | None = None,
         upscale_model: str | None = None,
+        upscale_scale: float | None = None,
         epoch: int | None = None,
         expected_render: int | None = None,
     ) -> tuple[Path, bool, int]:
@@ -927,6 +938,7 @@ class StudioState:
             template_override=template_override,
             upscale=upscale,
             upscale_model=upscale_model,
+            upscale_scale=upscale_scale,
         )
 
     def create_task(self, title: str) -> str:
@@ -1071,7 +1083,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                     img = STATE.compose_for_output(STATE.snapshot(idx), upscale=False)
                 elif layer == "upscaled":
                     m_name = (qs.get("model", [""])[0] or "").strip() or None
-                    img = STATE.compose_for_output(STATE.snapshot(idx), upscale=True, upscale_model=m_name)
+                    sc_raw = (qs.get("scale", [""])[0] or "").strip()
+                    sc_val = float(sc_raw) if sc_raw else None
+                    img = STATE.compose_for_output(
+                        STATE.snapshot(idx), upscale=True, upscale_model=m_name, upscale_scale=sc_val
+                    )
                 else:
                     img = STATE.get_work(idx)
                 ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 93])
@@ -1773,6 +1789,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                     render_version = STATE.render_version
                     do_upscale = bool(body.get("upscale_enabled", STATE.config.get("upscale_enabled", False)))
                     up_model = str(body.get("upscale_model") or STATE.config.get("upscale_model") or "").strip() or None
+                    up_scale_raw = body.get("upscale_scale", STATE.config.get("upscale_scale", 1.4))
+                    try:
+                        up_scale = max(1.0, min(2.0, float(up_scale_raw)))
+                    except Exception:
+                        up_scale = 1.4
                     filenames = [f.name for f in STATE.files]
                     n_files = len(filenames)
                     if isinstance(req_indices, list):
@@ -1808,7 +1829,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                         total = len(indices)
                         cur_counter = start_counter if auto_renumber else int(STATE.config.get("name_counter", 1))
                         for step, img_idx in enumerate(indices, 1):
-                            up_tag = " [2×高清放大]" if do_upscale else ""
+                            up_tag = f" [{up_scale:.2f}×高清放大]" if do_upscale else ""
                             STATE.update_task(
                                 tid,
                                 done=step - 1,
@@ -1822,6 +1843,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                                 template_override=tpl_for_batch,
                                 upscale=do_upscale,
                                 upscale_model=up_model,
+                                upscale_scale=up_scale,
                                 epoch=epoch,
                                 expected_render=render_version,
                             )

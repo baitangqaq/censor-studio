@@ -106,8 +106,8 @@ class ImageUpscaler:
         tile_size: int = 512,
         tile_pad: int = 24,
         out_scale: float | None = None,
-    ) -> tuple[np.ndarray, int]:
-        """对 BGR 图像执行超分放大，返回 (放大后的 BGR 图, 模型原生倍率)。"""
+    ) -> tuple[np.ndarray, float]:
+        """对 BGR 图像执行超分放大，返回 (放大后的 BGR 图, 实际生效倍率)。"""
         import torch
 
         scale = self.ensure_loaded(model_path)
@@ -174,9 +174,16 @@ class ImageUpscaler:
         out_u8 = np.clip(np.round(out_rgb * 255.0), 0, 255).astype(np.uint8)
         out_bgr = cv2.cvtColor(out_u8, cv2.COLOR_RGB2BGR)
 
-        if out_scale is not None and abs(out_scale - scale) > 1e-3 and out_scale > 0:
-            tw = max(1, int(round(w * out_scale)))
-            th = max(1, int(round(h * out_scale)))
-            out_bgr = cv2.resize(out_bgr, (tw, th), interpolation=cv2.INTER_AREA if out_scale < scale else cv2.INTER_LANCZOS4)
+        actual_scale = float(scale)
+        if out_scale is not None and out_scale > 0 and abs(float(out_scale) - float(scale)) > 1e-3:
+            target_scale = max(1.0, min(4.0, float(out_scale)))
+            tw = max(1, int(round(w * target_scale)))
+            th = max(1, int(round(h * target_scale)))
+            out_bgr = cv2.resize(
+                out_bgr,
+                (tw, th),
+                interpolation=cv2.INTER_AREA if target_scale < scale else cv2.INTER_LANCZOS4,
+            )
+            actual_scale = tw / max(1.0, float(w))
 
-        return out_bgr, scale
+        return out_bgr, actual_scale
